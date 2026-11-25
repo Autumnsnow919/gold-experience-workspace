@@ -19,7 +19,7 @@
 ## 基线模型试跑
 
 - 模型、次数、推理强度、harness 按客户口径（knowledge/su/customers.md）；没指定客户时，用对标基准公开成绩里的同款模型，每题至少 5 次。
-- 调模型要密钥：只用 {{DEPLOY_DIR}}/rollout.env 这一个文件（里面是跑基线用的模型接口密钥），push 到临时机的 /tmp/<工单号>/rollout.env，harbor 用 --env-file 读；不打印、不复制到别处、不写进日志和报告。跑完 down 掉机器（密钥随机器销毁）。
+- 调模型要密钥：只用 {{DEPLOY_DIR}}/rollout.env 这一个文件（OPENAI_API_KEY / OPENAI_BASE_URL 调 GPT 系列，如 gpt-6.1-sol、gpt-6-astra、gpt-6.2-sol；ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL 调 Claude 系列，如 claude-opus-5-5），push 到临时机的 /tmp/<工单号>/rollout.env，harbor 用 --env-file 读；不打印、不复制到别处、不写进日志和报告。跑完 down 掉机器（密钥随机器销毁）。
 - 每次运行从干净状态开始，不挑结果、不重跑正常失败；API 中断、限流这类基建故障可以补跑，原记录保留，报告里单列。
 - 记清楚：模型和实际版本、harness、推理强度、时限、号池，报告里写出来。不同号池跑出的通过率可能差很多（苏苏 11-03 自己跑 7/8，出题人报的低得多）。
 

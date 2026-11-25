@@ -29,7 +29,9 @@ API = os.environ.get("DSH_SUPERAGENT_URL", f"http://127.0.0.1:{CONF['PANEL_PORT'
 HOME = Path.home()
 
 OWNER = {"id": CONF["OWNER_OPEN_ID"], "name": CONF["OWNER_FULL_NAME"]}
-WORK_CHAT = {"chatId": CONF["WORK_CHAT_ID"], "name": CONF["WORK_CHAT_NAME"], "listen": "all"}
+WORK_CHAT = {"chatId": CONF.get("WORK_CHAT_ID", "").strip(), "name": CONF.get("WORK_CHAT_NAME", "").strip(), "listen": "all"}
+# 第二位负责人（JIAQI_OPEN_ID）也能直接派活。没设主工作群时（子谦 2026-11-25：先只给负责人用），只接负责人的私聊和 @。
+CO_OWNERS = [{"id": CONF["JIAQI_OPEN_ID"].strip(), "name": "Jiaqi Chen"}] if CONF.get("JIAQI_OPEN_ID", "").strip() else []
 # 研发组（新）：也收全部消息、成员进白名单的群。未配置 RND_CHAT_ID 时只有主工作群。
 RND_CHAT = {"chatId": CONF.get("RND_CHAT_ID", "").strip(), "name": CONF.get("RND_CHAT_NAME", "").strip(), "listen": "all"}
 MODEL = {"provider": CONF.get("MODEL_PROVIDER") or "deepseek-official", "model": CONF.get("MODEL", "deepseek-v4-pro"),
@@ -40,7 +42,7 @@ FEISHU = {
     "readPageSize": 20,
     "linkTimeoutMs": 5000,
     # 主工作群和研发组（新）收全部消息，以便判断不 @ 时是不是在叫{{AGENT_NAME}}；其他群只在被 @ 时接收；私聊开启。
-    "chats": [WORK_CHAT, *([RND_CHAT] if RND_CHAT["chatId"] else [])],
+    "chats": [c for c in (WORK_CHAT, RND_CHAT) if c["chatId"]],
     "directMessages": True,
     "otherChats": "mentions",
 }
@@ -93,8 +95,8 @@ RULES = [{**r, "name": agentconf.render(r["name"], CONF), "instruction": agentco
 
 POLICY_FEISHU = {
     # 能直接派活的人：HW + 研发组（新）群成员（启动时和点「立即同步」时从群里同步）；未配置研发组则同步主工作群。
-    "allowed": [OWNER],
-    "syncChat": (RND_CHAT if RND_CHAT["chatId"] else WORK_CHAT)["chatId"],
+    "allowed": [OWNER, *CO_OWNERS],
+    "syncChat": (RND_CHAT if RND_CHAT["chatId"] else WORK_CHAT)["chatId"],   # 空字符串 = 不同步
     # 登记的 AI 同事机器人（应用 ID cli_xxx 或 open_id）：只有名单里的机器人发来的消息才会交给判断。
     # 来自 agent.conf 的 PEER_BOTS（「ID:名字」用分号隔开），面板里另加的也保留。
     "bots": [{"id": i.strip(), "name": n.strip()[:100]} for i, _, n in

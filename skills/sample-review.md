@@ -10,7 +10,7 @@
 
 第一次接这类单、或者有一段时间没接，先读：
 - {{REPO_DIR}}/knowledge/su/principles.md：苏苏怎么看小样（必读，每单都按它判断）
-- {{REPO_DIR}}/knowledge/su/cases.md：她看过的 19 个案例，学她怎么查出来的
+- {{REPO_DIR}}/knowledge/su/cases.md：她看过的案例，学她怎么查出来的
 - {{REPO_DIR}}/knowledge/su/customers.md：各家客户的验收口径
 - {{REPO_DIR}}/knowledge/benchmarks/registry.md：原基准在哪、对比什么
 - {{REPO_DIR}}/knowledge/reference/realism-standard.md：真实性打分表
@@ -53,8 +53,6 @@
 5. 实际结果验收：只造出「文件存在」「日志说成功」「状态标记为完成」而结果是错的。
 6. 干净重放：用包里的版本从头跑一次参考解，分数和记录一致。
 7. 失败归因：把已有失败按模型做错、预算耗尽、API 限流、环境故障分类。
-
-部分分的基准（如 OSWorld 2.0）还要查：是不是用 all(...) 合成了全有全无；每个扣分点是不是对应一条明确要求。
 
 只报能复现的问题：每个问题写清复现步骤（改了哪个文件、怎么跑、得了几分）。想到了但没复现的，写在「风险，待验证」，不算阻塞。不要为了找问题而找问题（苏苏：问题修不完，抓大的）。
 

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""大肥鱼读群：导出群聊记录、维护每个群的「群档案」（以机器人身份，只读群消息）。
+
+  dafeiyu-groups list
+      机器人所在的群，以及每个群档案的更新时间。
+  dafeiyu-groups history <chat_id> [--days 30] [--max 1500] [--out 文件]
+      把群里最近的聊天导出成好读的记录（时间、发言人、内容、文件、回复关系）。
+      子谦本人说的话、提到子谦的话行首标 ★。不给 --out 时打印出来。
+  dafeiyu-groups profile <chat_id>
+      打印这个群的档案（没有时说明没有）。
+  dafeiyu-groups profile <chat_id> --write <文件>
+      用文件内容保存/覆盖这个群的档案。
+
+群档案保存在 <部署目录>/state/knowledge/groups/<chat_id>.md，只在本机，不进 Git 仓库。
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "deploy"))
+import agentconf  # noqa: E402
+CONF = agentconf.load()
+KNOW = BASE / "state" / "knowledge" / "groups"
+LARK = os.environ.get("DAFEIYU_LARK") or ("lark-cli" if os.environ.get("DSH_SUPERAGENT_FEISHU_BOT") else str(Path.home() / ".local/bin/lark-bot"))
+OWNER_NAMES = tuple(dict.fromkeys([CONF["OWNER_FULL_NAME"], CONF["OWNER_NAME"]]))
+OWNER_ID = CONF["OWNER_OPEN_ID"]
+SH = timezone(timedelta(hours=8))
+
+
+def lark(*args):
+    p = subprocess.run([LARK, *args], capture_output=True, text=True, timeout=180)
+    try:
+        d = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        raise SystemExit("飞书 CLI 没有返回 JSON：" + (p.stdout + p.stderr)[-300:])
+    if d.get("ok") is False:
+        raise SystemExit("飞书 CLI 报错：" + json.dumps(d.get("error"), ensure_ascii=False)[:300])
+    return d.get("data", d)
+
+
+def chats():
+    out, token = [], ""
+    while True:
+        params = {"page_size": 100, **({"page_token": token} if token else {})}
+        d = lark("api", "GET", "/open-apis/im/v1/chats", "--as", "bot", "--params", json.dumps(params), "--format", "json")
+        out += d.get("items", [])
+        token = d.get("page_token") or ""
+        if not d.get("has_more") or not token:
+            return out
+
+
+def profile_path(chat):
+    if not re.fullmatch(r"oc_[A-Za-z0-9]+", chat):
+        raise SystemExit("群 ID 要以 oc_ 开头")
+    return KNOW / f"{chat}.md"
+
+
+def cmd_list(_):
+    for c in chats():
+        p = profile_path(c["chat_id"])
+        when = datetime.fromtimestamp(p.stat().st_mtime, SH).strftime("%m-%d %H:%M") if p.exists() else "还没有档案"
+        print(f"{c['chat_id']}  {c.get('name')}  档案：{when}")
+
+
+def text_of(m):
+    c = m.get("content")
+    if isinstance(c, dict):
+        c = json.dumps(c, ensure_ascii=False)
+    c = str(c or "")
+    c = re.sub(r'<file key="[^"]*" name="([^"]*)"/>', r"[文件 \1]", c)
+    c = re.sub(r'<image key="[^"]*"/>|<img[^>]*>', "[图片]", c)
+    c = re.sub(r"</?p>", " ", c)
+    return " ".join(c.split())
+
+
+def cmd_history(a):
+    start = (datetime.now(SH) - timedelta(days=a.days)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+    # 从新往旧读，保证最近的消息一定在；页数上限按要的条数放开（默认只有 10 页 = 500 条）。
+    pages = str(min(1000, a.max // 50 + 2))
+    d = lark("im", "+chat-messages-list", "--chat-id", a.chat, "--as", "bot", "--order", "desc", "--page-size", "50",
+             "--page-all", "--page-limit", pages, "--no-reactions", "--start", start, "--format", "json")
+    ms = list(reversed((d.get("messages") or d.get("items") or [])[: a.max]))
+    ids = {m.get("message_id"): i + 1 for i, m in enumerate(ms)}
+    span = f"{ms[0].get('create_time', '')} 到 {ms[-1].get('create_time', '')}" if ms else "无消息"
+    more = "；更早的消息没读，需要时加大 --max" if len(ms) >= a.max else ""
+    lines = [f"# 群聊记录 {a.chat}：要求最近 {a.days} 天，实际 {span}，共 {len(ms)} 条（★ = 子谦说的或提到子谦）{more}", ""]
+    for i, m in enumerate(ms, 1):
+        sender = m.get("sender") or {}
+        who = sender.get("name") or ("机器人" if sender.get("sender_type") == "app" else sender.get("id") or "?")
+        if sender.get("sender_type") == "app":
+            who += "（机器人）"
+        body = text_of(m)
+        if m.get("deleted"):
+            body = "[已撤回]"
+        star = "★" if (sender.get("id") == OWNER_ID or who.startswith(OWNER_NAMES) or any(n in body for n in OWNER_NAMES)) else " "
+        reply = ids.get(m.get("parent_id"))
+        ref = f"（回复 #{reply}）" if reply else ""
+        lines.append(f"{star}#{i} {m.get('create_time', '')[5:16]} {who}{ref}：{body}")
+    text = "\n".join(lines) + "\n"
+    if a.out:
+        Path(a.out).write_text(text, encoding="utf8")
+        print(f"已导出 {len(ms)} 条到 {a.out}")
+    else:
+        print(text)
+
+
+def cmd_profile(a):
+    p = profile_path(a.chat)
+    if a.write:
+        KNOW.mkdir(parents=True, exist_ok=True)
+        body = Path(a.write).read_text(encoding="utf8").strip()
+        stamp = datetime.now(SH).strftime("%Y-%m-%d %H:%M")
+        p.write_text(f"<!-- 群档案 {a.chat}，更新于 {stamp}（北京时间） -->\n{body}\n", encoding="utf8")
+        os.chmod(p, 0o600)
+        print(f"已保存群档案 {p}")
+    elif p.exists():
+        print(p.read_text(encoding="utf8"))
+    else:
+        print(f"这个群（{a.chat}）还没有档案。先用 history 读群聊记录，整理后用 --write 保存。")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    p = sub.add_parser("history"); p.add_argument("chat"); p.add_argument("--days", type=int, default=30)
+    p.add_argument("--max", type=int, default=1500); p.add_argument("--out")
+    p = sub.add_parser("profile"); p.add_argument("chat"); p.add_argument("--write")
+    a = ap.parse_args()
+    {"list": cmd_list, "history": cmd_history, "profile": cmd_profile}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

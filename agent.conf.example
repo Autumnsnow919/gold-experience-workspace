@@ -1,0 +1,26 @@
+# 黄金体验的实例配置样例：复制成 agent.conf 后逐项填写。没有任何密钥。
+AGENT_ID=gold-experience
+AGENT_NAME=黄金体验
+AGENT_FEISHU_NAME=黄金体验
+AGENT_ALIASES=黄金体验、Gold Experience、小样质检
+OWNER_NAME=子谦
+OWNER_FULL_NAME=邓子谦
+OWNER_OPEN_ID=
+JIAQI_OPEN_ID=                # Jiaqi Chen 在本应用下的 open_id（每个飞书应用看到的 open_id 不同）
+BOT_OPEN_ID=
+FEISHU_APP_ID=
+WORK_CHAT_ID=
+WORK_CHAT_NAME=
+RND_CHAT_ID=
+RND_CHAT_NAME=
+DEPLOY_DIR=/home/goldexp/gold-experience-deployment
+PANEL_PORT=3084
+GITHUB_REPO=Autumnsnow919/gold-experience-workspace
+MODEL_PROVIDER=tosky
+MODEL=claude-opus-5-5
+MAX_WORKERS=3
+PEER_BOTS=
+LISTEN_GROUPS=none
+OPEN_CHATS=
+CVM_REGION=ap-bangkok
+HARBOR=/home/goldexp/hvenv/bin/harbor

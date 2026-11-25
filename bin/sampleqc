@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 小样质检基础工具，用法见 sampleqc --help
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+[ -f "$ROOT/agent.conf" ] && { set -a; . "$ROOT/agent.conf"; set +a; }
+export HARBOR
+exec python3 "$ROOT/tools/sampleqc.py" "$@"

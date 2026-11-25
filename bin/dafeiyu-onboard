@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""入职材料：把机器人所在各群的聊天记录整理成「负责人平时在干什么」的阅读材料（以机器人身份，只读）。
+
+  dafeiyu-onboard collect [--days 60] [--max 3000] [--chat oc_xxx ...] [--out 目录]
+      逐群导出聊天记录，并生成三份索引：
+        index.md   每个群：多少消息、谁最活跃、负责人说了几句、被点名几次、常出现的文档链接
+        owner.md   跨群按时间排好的「负责人说的话 + 别人找负责人的话」，带它们回复的那条
+        links.md   群里出现过的飞书文档、表格、知识库链接，按出现次数排序
+      groups/ 下是每个群的完整记录。默认输出到当前目录下的 onboard-<日期>/。
+
+材料里有聊天原文：只放在工单目录里，不提交到 Git，不发到群里。
+怎么用这些材料蒸馏出工作清单，见团队技能 dsh-superagent-onboarding。
+"""
+import argparse
+import collections
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("agent_groups", str(HERE / "dafeiyu-groups"))
+_spec = importlib.util.spec_from_loader("agent_groups", _loader)
+groups = importlib.util.module_from_spec(_spec)
+_loader.exec_module(groups)
+
+SH = timezone(timedelta(hours=8))
+LINE = re.compile(r"^([★ ])#(\d+) (\d\d-\d\d \d\d:\d\d) (.+?)(?:（回复 #(\d+)）)?：(.*)$")
+LINK = re.compile(r"https?://[\w.-]*(?:feishu\.cn|larksuite\.com)/(?:docx|docs|wiki|sheets|base|file|drive/folder|mindnotes|minutes)/[\w-]+")
+
+
+def safe(name):
+    return re.sub(r"[^\w\u4e00-\u9fff-]+", "_", name or "未命名")[:40]
+
+
+def parse(text):
+    rows = []
+    for line in text.splitlines():
+        m = LINE.match(line)
+        if m:
+            star, idx, when, who, parent, body = m.groups()
+            rows.append(dict(star=star == "★", idx=int(idx), when=when, who=who, parent=int(parent) if parent else None, body=body))
+    return rows
+
+
+def collect(a):
+    out = Path(a.out or f"onboard-{datetime.now(SH):%Y%m%d}").resolve()
+    (out / "groups").mkdir(parents=True, exist_ok=True)
+    os.chmod(out, 0o700)
+    # 材料里有聊天原文，任何情况下都不能被 git add 进仓库。
+    (out / ".gitignore").write_text("*\n", encoding="utf8")
+    owner_names = groups.OWNER_NAMES
+    chats = [c for c in groups.chats() if not a.chat or c["chat_id"] in a.chat]
+    index = [f"# 入职材料索引（最近 {a.days} 天，生成于 {datetime.now(SH):%Y-%m-%d %H:%M}）", "",
+             f"负责人：{'、'.join(owner_names)}。★ = 负责人说的或提到负责人的消息。机器人只看得到它在的群，私聊看不到。", ""]
+    owner_lines, links = [], collections.Counter()
+    link_ctx = {}
+    for c in chats:
+        chat, name = c["chat_id"], c.get("name") or "未命名"
+        f = out / "groups" / f"{safe(name)}-{chat}.txt"
+        try:
+            groups.cmd_history(argparse.Namespace(chat=chat, days=a.days, max=a.max, out=str(f)))
+        except SystemExit as e:
+            index += [f"## {name}（{chat}）", f"读不到：{e}", ""]
+            continue
+        text = f.read_text(encoding="utf8")
+        rows = parse(text)
+        by_idx = {r["idx"]: r for r in rows}
+        senders = collections.Counter(r["who"] for r in rows if not r["who"].endswith("（机器人）") and r["who"] != "?")
+        bots = collections.Counter(r["who"] for r in rows if r["who"].endswith("（机器人）"))
+        own = [r for r in rows if r["who"].startswith(owner_names)]
+        asked = [r for r in rows if r["star"] and not r["who"].startswith(owner_names)]
+        for r in rows:
+            for u in LINK.findall(r["body"]):
+                links[u] += 1
+                link_ctx.setdefault(u, f"{name} {r['when']} {r['who']}：{r['body'][:80]}")
+        for r in own + asked:
+            if r["body"] in ("[已撤回]", ""):
+                continue
+            parent = by_idx.get(r["parent"]) if r["parent"] else None
+            owner_lines.append((r["when"], name, r, parent))
+        span = f"{rows[0]['when']} 到 {rows[-1]['when']}" if rows else "无消息"
+        index += [f"## {name}（{chat}）",
+                  f"- 记录：{f.relative_to(out)}，{len(rows)} 条，{span}",
+                  f"- 最活跃的人：{'、'.join(f'{k}({v})' for k, v in senders.most_common(6)) or '无'}",
+                  f"- 群里的机器人：{'、'.join(f'{k}({v})' for k, v in bots.most_common(5)) or '无'}",
+                  f"- 负责人自己说了 {len(own)} 条；别人找负责人或提到负责人 {len(asked)} 条",
+                  ""]
+    owner_lines.sort(key=lambda x: x[0])
+    om = [f"# 负责人相关的话（跨群按时间排序，共 {len(owner_lines)} 条）", "",
+          "每条前面是群名。「↳」后面是这条回复的原消息。先通读一遍，找反复出现的事：谁来要、要什么、负责人怎么回、最后交了什么。", ""]
+    for when, name, r, parent in owner_lines:
+        om.append(f"[{name}] {when} {r['who']}：{r['body']}")
+        if parent:
+            om.append(f"    ↳ {parent['who']}：{parent['body'][:200]}")
+    lk = ["# 群里出现过的飞书文档和表格（按出现次数）", "",
+          "用 lark-cli 读：文档 lark-cli docs +fetch --doc <链接> --as bot；读不到说明机器人没有权限，记成缺口。", ""]
+    for u, n in links.most_common(80):
+        lk.append(f"- {n} 次  {u}\n  首次：{link_ctx[u]}")
+    (out / "index.md").write_text("\n".join(index) + "\n", encoding="utf8")
+    (out / "owner.md").write_text("\n".join(om) + "\n", encoding="utf8")
+    (out / "links.md").write_text("\n".join(lk) + "\n", encoding="utf8")
+    for p in out.rglob("*"):
+        if p.is_file():
+            os.chmod(p, 0o600)
+    print(f"已整理 {len(chats)} 个群到 {out}：index.md（先读）、owner.md（{len(owner_lines)} 条）、links.md（{len(links)} 个链接）、groups/")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("collect")
+    p.add_argument("--days", type=int, default=60)
+    p.add_argument("--max", type=int, default=3000, help="每个群最多读多少条")
+    p.add_argument("--chat", action="append", help="只整理这些群（可重复）")
+    p.add_argument("--out")
+    a = ap.parse_args()
+    collect(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

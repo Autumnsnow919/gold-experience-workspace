@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""大肥鱼：腾讯云机器只读查询（通过 tccli）。
+
+  dafeiyu-fleet instances [--region ap-seoul ...] [--all-regions] [--name 关键词] [--json]
+      列出实例：名字、ID、状态、规格、公网 IP、计费方式、创建时间，以及按状态的台数。
+  dafeiyu-fleet monitor <实例ID或名字> [--region ap-seoul] [--metric CPUUsage|MemUsage|...] [--minutes 60] [--json]
+      查一台机器最近一段时间的监控（默认 CPU 利用率，5 分钟一个点）。
+  dafeiyu-fleet regions
+      列出账号可用的地域。
+  dafeiyu-fleet look <实例ID或名字> [--region ap-seoul]
+      经腾讯云自动化助手（TAT）进到机器里看一眼：负载、内存、磁盘、最占资源的进程、各用户的 tmux 会话、Docker 容器、GPU。只读。
+  dafeiyu-fleet exec <实例ID或名字> [--region ap-seoul] [--user root] [--timeout 60] [--approved] -- <命令>
+      在机器上执行一条命令并取回输出。默认只允许只读命令；会改动机器的命令会被拦下，人拍板后加 --approved 才执行。
+
+instances/monitor/regions/look 只读：不开机、不关机、不改配置。默认地域取 DAFEIYU_CVM_REGION（未设为 ap-seoul）。
+tccli 的凭据来自运行账号的 tccli 配置（tccli configure），本工具不读取、不打印凭据。
+"""
+import argparse
+import base64
+import json
+import re
+import time
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "deploy"))
+import agentconf  # noqa: E402
+CONF = agentconf.load()
+TCCLI = os.environ.get("DAFEIYU_TCCLI", "tccli")
+DEFAULT_REGION = os.environ.get("DAFEIYU_CVM_REGION", CONF.get("CVM_REGION") or "ap-seoul")
+SHANGHAI = timezone(timedelta(hours=8))
+STATES = {"RUNNING": "运行中", "STOPPED": "已关机", "STARTING": "开机中", "STOPPING": "关机中", "PENDING": "创建中",
+          "REBOOTING": "重启中", "SHUTDOWN": "停止待销毁", "TERMINATING": "销毁中", "LAUNCH_FAILED": "创建失败"}
+CHARGE = {"PREPAID": "包年包月", "POSTPAID_BY_HOUR": "按量计费", "SPOTPAID": "竞价", "CDHPAID": "专用宿主机"}
+
+
+class CloudError(Exception):
+    pass
+
+
+def tccli_env():
+    """tccli 每次调用都会改写 ~/.tccli 下的配置和日志。这里由工具读取凭据，经环境变量交给 tccli，
+    并让它在临时目录里写配置和日志，所以在只读或受限的运行环境里也能查，且不改动 ~/.tccli。"""
+    env = dict(os.environ, PYTHONWARNINGS="ignore")
+    cred = os.path.expanduser("~/.tccli/default.credential")
+    try:
+        with open(cred) as f:
+            c = json.load(f)
+        env.setdefault("TENCENTCLOUD_SECRET_ID", c.get("secretId", ""))
+        env.setdefault("TENCENTCLOUD_SECRET_KEY", c.get("secretKey", ""))
+    except (OSError, ValueError):
+        pass  # 没有凭据文件时交给 tccli 自己报错
+    env["HOME"] = tempfile.mkdtemp(prefix="dafeiyu-tccli-")
+    return env
+
+
+def tccli(*args):
+    env = tccli_env()
+    try:
+        p = subprocess.run([TCCLI, *args, "--output", "json"], capture_output=True, text=True, timeout=60, env=env)
+    except FileNotFoundError:
+        raise CloudError("本机没有安装 tccli。")
+    except subprocess.TimeoutExpired:
+        raise CloudError("腾讯云接口 60 秒没有响应。")
+    finally:
+        shutil.rmtree(env["HOME"], ignore_errors=True)
+    text = (p.stdout or "") + (p.stderr or "")
+    if p.returncode != 0:
+        if any(k in text for k in ("secretId is invalid", "SecretId", "credential", "AuthFailure")):
+            raise CloudError("tccli 没有可用的凭据，需要先在本机运行 tccli configure 配置只读子账号的密钥。")
+        if "PermissionError" in text or "Permission denied" in text:
+            raise CloudError("运行环境不允许 tccli 读写它的配置或日志目录。这是运行环境的限制，不要复制凭据或改 HOME 绕过，报告给人处理。")
+        if "UnauthorizedOperation" in text or "AccessDenied" in text:
+            raise CloudError("当前腾讯云账号没有这项查询的权限（需要 CVM / 云监控只读权限）。")
+        raise CloudError("tccli 调用失败：" + text.strip().splitlines()[-1][:200] if text.strip() else "tccli 调用失败。")
+    try:
+        data = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        raise CloudError("tccli 返回的不是 JSON。")
+    return data.get("Response", data)
+
+
+def describe(region):
+    rows, offset = [], 0
+    while True:
+        page = tccli("cvm", "DescribeInstances", "--region", region, "--Limit", "100", "--Offset", str(offset))
+        items = page.get("InstanceSet") or []
+        for m in items:
+            rows.append(dict(region=region, id=m.get("InstanceId"), name=m.get("InstanceName"), state=m.get("InstanceState"),
+                             type=m.get("InstanceType"), cpu=m.get("CPU"), memory_gb=m.get("Memory"),
+                             public_ip=(m.get("PublicIpAddresses") or [None])[0], charge=m.get("InstanceChargeType"),
+                             created=m.get("CreatedTime"), expires=m.get("ExpiredTime"),
+                             tags={t["Key"]: t["Value"] for t in m.get("Tags") or []}))
+        offset += len(items)
+        if not items or offset >= int(page.get("TotalCount", 0)):
+            return rows
+
+
+def regions():
+    page = tccli("cvm", "DescribeRegions")
+    return [r["Region"] for r in page.get("RegionSet", []) if r.get("RegionState") == "AVAILABLE"]
+
+
+def find(target, region):
+    rows = describe(region)
+    hit = [r for r in rows if target in (r["id"], r["name"])] or [r for r in rows if target in (r["name"] or "")]
+    if len(hit) != 1:
+        raise CloudError(f"{region} 里按「{target}」找到 {len(hit)} 台机器，请给准确的名字或实例 ID。"
+                         + ("候选：" + "、".join(f"{r['name']}({r['id']})" for r in hit[:8]) if hit else ""))
+    return hit[0]
+
+
+LOOK = r"""echo "== 概况"; hostname; uptime; nproc | sed 's/^/CPU 核数 /'; free -h | sed -n '1,2p'
+echo "== 磁盘"; df -h -x tmpfs -x devtmpfs -x overlay 2>/dev/null | head -8
+echo "== 最占 CPU 的进程"; ps -eo user,pcpu,pmem,etime,args --sort=-pcpu | head -12 | cut -c1-200
+echo "== tmux 会话"; for u in root $(ls /home 2>/dev/null); do sudo -u "$u" tmux ls 2>/dev/null | sed "s/^/$u: /"; done
+echo "== Docker 容器"; (docker ps --format '{{.Names}}  {{.Status}}  {{.Image}}' 2>/dev/null | head -15) || echo "无 docker"
+echo "== GPU"; (nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null) || echo "无 GPU"
+"""
+
+# 会改动机器的命令：没有 --approved 时拦下。这只是安全网，规则本身见 cloud-fleet 技能。
+MUTATING = re.compile(r"(^|[;&|`(\s])(rm|rmdir|mv|dd|mkfs\S*|shutdown|reboot|poweroff|halt|kill|pkill|killall|chmod|chown|useradd|userdel|passwd|"
+                      r"crontab|truncate|shred|apt(-get)?|yum|dnf|pip3?|npm|git\s+(push|reset|checkout|clean)|"
+                      r"systemctl\s+(start|stop|restart|reload|enable|disable|kill)|service\s+\S+\s+(start|stop|restart)|"
+                      r"docker\s+(rm|rmi|stop|kill|restart|run|exec|prune|system)|tmux\s+(kill|send)|sed\s+-i|tee)\b|>>?\s*(?!/dev/null\b)[/~$\w]")
+
+
+def tat_run(target, region, script, user="root", timeout=60):
+    m = find(target, region)
+    if m["state"] != "RUNNING":
+        raise CloudError(f"{m['name']}（{m['id']}）现在是{STATES.get(m['state'], m['state'])}，进不去。")
+    content = base64.b64encode(script.encode()).decode()
+    inv = tccli("tat", "RunCommand", "--region", region, "--InstanceIds", json.dumps([m["id"]]), "--Content", content,
+                "--CommandType", "SHELL", "--Timeout", str(timeout), "--Username", user,
+                "--CommandName", "dafeiyu-inspect", "--SaveCommand", "false")
+    inv_id = inv.get("InvocationId")
+    if not inv_id:
+        raise CloudError("自动化助手没有接下这条命令。")
+    deadline = time.time() + timeout + 30
+    while time.time() < deadline:
+        time.sleep(3)
+        page = tccli("tat", "DescribeInvocationTasks", "--region", region, "--HideOutput", "False",
+                     "--Filters", json.dumps([{"Name": "invocation-id", "Values": [inv_id]}]))
+        task = (page.get("InvocationTaskSet") or [{}])[0]
+        status = task.get("TaskStatus")
+        if status in ("SUCCESS", "FAILED", "TIMEOUT", "CANCELLED", "TERMINATED", "START_FAILED", "AGENT_OFFLINE"):
+            res = task.get("TaskResult") or {}
+            out = base64.b64decode(res.get("Output") or "").decode(errors="replace")
+            return m, status, res.get("ExitCode"), out
+    raise CloudError("命令下发后等了太久没有结果，调用号 " + inv_id + "。")
+
+
+def cmd_look(a):
+    region = (a.region or [DEFAULT_REGION])[0]
+    m, status, code, out = tat_run(a.target, region, LOOK, timeout=60)
+    print(f"{m['name']}（{m['id']}，{region}），截至 {now()}（上海时间），经腾讯云自动化助手查看，只读：")
+    print(out.rstrip())
+    if status != "SUCCESS":
+        print(f"注意：命令状态 {status}，退出码 {code}，输出可能不完整。")
+
+
+def cmd_exec(a):
+    region = (a.region or [DEFAULT_REGION])[0]
+    command = " ".join(a.command).strip()
+    if not command:
+        raise CloudError("没有给要执行的命令。")
+    if MUTATING.search(command) and not a.approved:
+        raise CloudError("这条命令会改动机器（删改文件、杀进程、重启、装软件、改配置等），按规矩要先让机器负责人和子谦拍板；"
+                         "拍板后再加 --approved 执行。只是想看情况，请改用只读命令或 look。")
+    m, status, code, out = tat_run(a.target, region, command, user=a.user, timeout=a.timeout)
+    print(f"{m['name']}（{m['id']}）上以 {a.user} 执行，状态 {status}，退出码 {code}，截至 {now()}：")
+    print(out.rstrip())
+
+
+def now():
+    return datetime.now(SHANGHAI).isoformat(timespec="seconds")
+
+
+def cmd_instances(a):
+    where = regions() if a.all_regions else (a.region or [DEFAULT_REGION])
+    rows, failed = [], {}
+    for r in where:
+        try:
+            rows += describe(r)
+        except CloudError as e:
+            failed[r] = str(e)
+            if not a.all_regions:
+                raise
+    if a.name:
+        rows = [r for r in rows if a.name in (r["name"] or "")]
+    count = {}
+    for r in rows:
+        count[r["state"]] = count.get(r["state"], 0) + 1
+    out = dict(as_of=now(), regions=where, instances=rows, by_state=count, failed_regions=failed)
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1)); return
+    print(f"截至 {out['as_of']}（上海时间），地域 {', '.join(where)}" + (f"，名字含「{a.name}」" if a.name else "") + f"：共 {len(rows)} 台，"
+          + "，".join(f"{STATES.get(k, k)} {v}" for k, v in sorted(count.items())) + "。")
+    for r in sorted(rows, key=lambda r: (r["region"], r["state"] != "RUNNING", r["name"] or "")):
+        print(f"- {r['name']}（{r['id']}，{r['region']}）：{STATES.get(r['state'], r['state'])}，{r['type']} {r['cpu']} 核 {r['memory_gb']} GB，"
+              f"{CHARGE.get(r['charge'], r['charge'])}，公网 {r['public_ip'] or '无'}，创建于 {r['created']}")
+    for r, e in failed.items():
+        print(f"注意：{r} 没查成：{e}")
+
+
+def cmd_monitor(a):
+    region = (a.region or [DEFAULT_REGION])[0]
+    m = find(a.target, region)
+    end = datetime.now(SHANGHAI)
+    start = end - timedelta(minutes=a.minutes)
+    page = tccli("monitor", "GetMonitorData", "--region", region, "--Namespace", "QCE/CVM", "--MetricName", a.metric,
+                 "--Period", "300", "--StartTime", start.isoformat(timespec="seconds"), "--EndTime", end.isoformat(timespec="seconds"),
+                 "--Instances", json.dumps([{"Dimensions": [{"Name": "InstanceId", "Value": m["id"]}]}]))
+    pts = (page.get("DataPoints") or [{}])[0]
+    values = [v for v in pts.get("Values") or [] if v is not None]
+    stamps = pts.get("Timestamps") or []
+    out = dict(as_of=now(), instance=m, metric=a.metric, minutes=a.minutes, points=len(values),
+               latest=values[-1] if values else None, avg=round(sum(values) / len(values), 2) if values else None,
+               max=max(values) if values else None,
+               latest_at=datetime.fromtimestamp(stamps[-1], SHANGHAI).isoformat(timespec="minutes") if stamps else None)
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1)); return
+    if not values:
+        print(f"{m['name']}（{m['id']}）最近 {a.minutes} 分钟没有 {a.metric} 数据（机器可能关着，或监控还没上报）。"); return
+    unit = "%" if a.metric.endswith("Usage") else ""
+    print(f"{m['name']}（{m['id']}，{STATES.get(m['state'], m['state'])}）最近 {a.minutes} 分钟的 {a.metric}：最新 {out['latest']}{unit}"
+          f"（{out['latest_at']}），平均 {out['avg']}{unit}，最高 {out['max']}{unit}，共 {len(values)} 个 5 分钟数据点。来源：腾讯云云监控。")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("instances"); p.add_argument("--region", action="append"); p.add_argument("--all-regions", action="store_true")
+    p.add_argument("--name", default=""); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("monitor"); p.add_argument("target"); p.add_argument("--region", action="append")
+    p.add_argument("--metric", default="CPUUsage"); p.add_argument("--minutes", type=int, default=60); p.add_argument("--json", action="store_true")
+    sub.add_parser("regions")
+    p = sub.add_parser("look"); p.add_argument("target"); p.add_argument("--region", action="append")
+    p = sub.add_parser("exec"); p.add_argument("target"); p.add_argument("--region", action="append")
+    p.add_argument("--user", default="root"); p.add_argument("--timeout", type=int, default=60)
+    p.add_argument("--approved", action="store_true")
+    # exec 的命令写在 -- 之后；之前的部分（机器名和选项，顺序不限）交给 argparse。
+    argv = sys.argv[1:]
+    command = []
+    if argv[:1] == ["exec"] and "--" in argv:
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    if argv[:1] == ["exec"] and not command:
+        a, command = ap.parse_known_args(argv)   # 没写 -- 时，多出来的部分就是命令
+    else:
+        a = ap.parse_args(argv)
+    if a.cmd == "exec":
+        a.command = command
+    try:
+        if a.cmd == "instances": cmd_instances(a)
+        elif a.cmd == "monitor": cmd_monitor(a)
+        elif a.cmd == "look": cmd_look(a)
+        elif a.cmd == "exec":
+            if not a.command:
+                raise CloudError("命令写在 -- 后面，例如：dafeiyu-fleet exec tbs-seoul-06 --region ap-seoul -- 'uptime'")
+            cmd_exec(a)
+        else: print("可用地域：" + "、".join(regions()))
+    except CloudError as e:
+        print("查不了：" + str(e)); return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

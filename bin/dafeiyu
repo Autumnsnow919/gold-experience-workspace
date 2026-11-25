@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# 大肥鱼控制命令：dsh-superagent 跑在 dsh-TUI 里，常驻在 tmux 会话 "dafeiyu"。
+#
+#   dafeiyu start      启动（已在运行则什么也不做）
+#   dafeiyu stop       优雅停止（等执行中的工单收尾，最多 5 分钟），并暂停自动恢复
+#   dafeiyu restart    重启
+#   dafeiyu status     状态；退出码 0 正常，1 没在跑，2 有部件报错，3 等待设置（同上游）
+#   dafeiyu console    进入操作台（DSH TUI）。离开按 Ctrl-b 再按 d，不要按 Ctrl-C
+#   dafeiyu doc        显示状态文档（飞书云文档，实时更新）的链接
+#   dafeiyu panel      显示 Web 管理面板地址（含本次启动的访问令牌）
+#   dafeiyu configure  把仓库里的提示词、技能和设置写进运行中的服务（参数传给 deploy/configure.py）
+#   dafeiyu check      给定时任务用：没在跑且不是人为停止的，就拉起来
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"   # 大肥鱼技能仓库
+# 实例配置：端口、部署目录、会话名等都来自 agent.conf。
+set -a; . "$ROOT/agent.conf"; set +a
+BASE="${DEPLOY_DIR:-$(dirname "$ROOT")}"                   # 部署目录
+export DSH_HOME="${DAFEIYU_DSH_HOME:-$BASE/dsh-home}"
+export PATH="/opt/node24/bin:$HOME/.local/bin:$PATH"
+STATE="$BASE/state"
+SESSION="${AGENT_ID:-dafeiyu}"
+DISPLAY_NAME="${AGENT_NAME:-$SESSION}"
+API="${DSH_SUPERAGENT_URL:-http://127.0.0.1:${PANEL_PORT:-3082}}/orchestrator/api"
+MARK="$STATE/.manually-stopped"
+LOG="$STATE/dafeiyu-control.log"
+mkdir -p "$STATE"
+if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -r "$BASE/secrets.env" ]; then set -a; . "$BASE/secrets.env"; set +a; fi
+
+log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+host_pids() {  # DSH 内核进程（dsh-tui 的 host-entry），只认本部署的 DSH_HOME
+  for p in $(pgrep -u "$(id -u)" -f 'dsh-adapter/host-entry.js' 2>/dev/null); do
+    tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "DSH_HOME=$DSH_HOME" && echo "$p"
+  done
+}
+state_json() { curl -s -m 5 -H 'x-orchestrator-request: 1' "$API/state"; }
+
+status() {
+  local pids; pids=$(host_pids | tr '\n' ' ')
+  local json; json=$(state_json)
+  if [ -z "$pids" ] || [ -z "$json" ]; then
+    echo "${DISPLAY_NAME} 没在运行${pids:+（进程 $pids 在，但管理接口没有应答）}。$( [ -f "$MARK" ] && echo '上次是人为停止的。')"
+    return 1
+  fi
+  python3 - "$json" "$pids" "$DISPLAY_NAME" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1]); pids = sys.argv[2].strip()
+setup = s["setup"]; health = s.get("health", {})
+errors = {k: v.get("detail") for k, v in health.items() if v.get("state") == "error"}
+print(f"{sys.argv[3]} 在运行（进程 {pids}）。执行中 {s['load']['running']} 个，排队 {s['load']['queued']} 个" + ("，处理已暂停" if s.get("paused") else "") + "。")
+if setup.get("problem"): print("等待设置：" + setup["problem"]["detail"])
+if setup.get("feishuProblem"): print("飞书未接入：" + setup["feishuProblem"]["detail"])
+for k, v in errors.items(): print(f"报错 {k}：{v}")
+sys.exit(3 if setup.get("problem") else 2 if errors or setup.get("feishuProblem") else 0)
+PY
+}
+
+start() {
+  rm -f "$MARK"
+  if [ -n "$(host_pids)" ]; then echo "已经在运行。"; status; return $?; fi
+  tmux has-session -t "$SESSION" 2>/dev/null && tmux kill-session -t "$SESSION"
+  # 工作目录放在状态目录。服务器上没有浏览器：BROWSER 指向一个把面板地址存进私有文件的小脚本。
+  rm -f "$STATE/panel-url"
+  tmux new-session -d -s "$SESSION" -x 220 -y 55 \
+    "cd '$STATE' && unset SSH_CONNECTION SSH_CLIENT SSH_TTY && export DSH_HOME='$DSH_HOME' DAFEIYU_STATE='$STATE' BROWSER='$ROOT/bin/dafeiyu-save-panel-url' PATH='$PATH' && exec dsh-tui"
+  tmux set-option -t "$SESSION" remain-on-exit off >/dev/null
+  # 状态文档：第二个窗口里每分钟检查一次，有变化就更新飞书云文档（见 bin/dafeiyu-status-doc）。
+  tmux new-window -d -t "$SESSION" -n status \
+    "export PATH='$PATH'; while true; do python3 '$ROOT/bin/dafeiyu-status-doc' loop 2>>'$STATE/status-doc.log'; sleep 30; done"
+  tmux select-window -t "$SESSION:0" 2>/dev/null
+  log "start"
+  for _ in $(seq 1 60); do
+    sleep 2
+    if [ -n "$(state_json)" ]; then status; return $?; fi
+  done
+  echo "等了 2 分钟管理接口还没起来，用 dafeiyu console 看看 TUI 里的报错。"; return 1
+}
+
+stop() {
+  date '+%F %T' >"$MARK"
+  local pids; pids=$(host_pids)
+  [ -z "$pids" ] && { echo "没在运行。"; tmux kill-session -t "$SESSION" 2>/dev/null; return 0; }
+  for p in $pids; do kill -INT "$p"; done
+  log "stop requested"
+  for _ in $(seq 1 300); do
+    sleep 1
+    [ -z "$(host_pids)" ] && { tmux kill-session -t "$SESSION" 2>/dev/null; echo "已停止。自动恢复已暂停，dafeiyu start 恢复。"; return 0; }
+  done
+  echo "5 分钟内没有停下来（没有强杀）。用 dafeiyu console 查看。"; return 1
+}
+
+case "${1:-status}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop && start ;;
+  status) status ;;
+  console|attach|tui)
+    tmux has-session -t "$SESSION" 2>/dev/null || { echo "没在运行，先 dafeiyu start。"; exit 1; }
+    echo "进入 ${DISPLAY_NAME} 操作台。离开：Ctrl-b 然后 d。不要按 Ctrl-C。"; sleep 1
+    exec tmux attach -t "$SESSION" ;;
+  doc) python3 "$ROOT/bin/dafeiyu-status-doc" url ;;
+  panel)
+    [ -s "$STATE/panel-url" ] || { echo "还没有面板地址（服务启动后几秒内生成）。"; exit 1; }
+    echo "管理面板（本次启动有效；在你电脑上用 ssh -L 3082:127.0.0.1:3082 或 VS Code 端口转发后打开）："
+    cat "$STATE/panel-url" ;;
+  configure) shift; exec python3 "$ROOT/deploy/configure.py" "$@" ;;
+  check)
+    status >/dev/null; code=$?
+    if [ "$code" = 1 ] && [ ! -f "$MARK" ]; then log "check: not running, starting"; start >/dev/null; fi ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

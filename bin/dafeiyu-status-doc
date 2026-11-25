@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""大肥鱼状态文档：把大肥鱼的运行状态、正在办的事和完成历史写进一份给人看的飞书云文档，并持续更新。
+
+  dafeiyu-status-doc once      生成或更新一次
+  dafeiyu-status-doc loop      每分钟检查一次：内容有变化就更新；没变化每 15 分钟刷新一次更新时间
+  dafeiyu-status-doc url       打印文档链接
+  dafeiyu-status-doc preview   只打印将写入的 Markdown，不碰飞书
+
+文档由机器人创建，首次创建时开给HW（可管理）和主工作群（可阅读）。
+私聊交办和其他群来的事只写时间和状态，不写内容。
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "deploy"))
+import agentconf  # noqa: E402
+CONF = agentconf.load()
+STATE = BASE / "state"
+RECORD = STATE / "status-doc.json"
+API = os.environ.get("DSH_SUPERAGENT_URL", f"http://127.0.0.1:{CONF['PANEL_PORT']}") + "/orchestrator/api/"
+LARK = os.environ.get("DAFEIYU_LARK", str(Path.home() / ".local/bin/lark-bot"))
+OWNER = CONF["OWNER_OPEN_ID"]
+PUBLIC_CHATS = {CONF["WORK_CHAT_ID"]: CONF["WORK_CHAT_NAME"]}   # 这些群来的事在文档里写明内容
+SHARE_CHAT = CONF["WORK_CHAT_ID"]
+TITLE = CONF["AGENT_NAME"] + "工作状态"
+HEARTBEAT = 15 * 60
+SH = timezone(timedelta(hours=8))
+STAGE = {"working": "正在做", "idle": "等后续消息", "person": "等人处理", "ended": "已结束", "queued": "排队中"}
+REPORT = {"ready": "已完成", "progress": "进行中", "waiting": "等待中", "blocked": "受阻", "failed": "失败", "dropped": "无需处理"}
+OUTCOME = {"completed": "完成", "merged": "已合并", "stopped": "人工结束", "dropped": "无需处理", "failed": "失败", "revoked": "授权撤销"}
+
+
+def api(path):
+    req = urllib.request.Request(API + path, headers={"x-orchestrator-request": "1"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read())
+
+
+def bj(iso):
+    if not iso:
+        return "—"
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(SH).strftime("%m-%d %H:%M")
+
+
+def one_line(text, n=160):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def origin(t):
+    """来源与是否公开内容。"""
+    basis = (t.get("mandate") or {}).get("basis") or {}
+    scope = basis.get("scope") or {}
+    if scope.get("direct"):
+        return "私聊", False
+    chat = scope.get("chatId")
+    if chat in PUBLIC_CHATS:
+        return PUBLIC_CHATS[chat], True
+    if basis.get("source") == "github":
+        return "GitHub", True
+    return "其他群", False
+
+
+def describe(t):
+    where, public = origin(t)
+    actor = ((t.get("mandate") or {}).get("actor") or {}).get("name") or {}
+    who = actor.get("zh") or actor.get("en") or "—"
+    title = t.get("title") if public else "（内容不公开）"
+    report = ((t.get("assignments") or [{}])[-1] or {}).get("report") or {}
+    return where, public, who, title, report
+
+
+DSH_HOME = Path(os.environ.get("DAFEIYU_DSH_HOME", Path(CONF.get("DEPLOY_DIR", BASE)) / "dsh-home"))
+TOOL_WORDS = {"skill": "读技能", "orchestrator_ack": "在群里确认", "orchestrator_report": "写内部汇报", "orchestrator_read": "读原消息和上下文",
+              "job_output": "等后台命令的结果", "read": "读文件", "write": "写文件", "edit": "改文件", "grep": "搜索文件内容",
+              "glob": "找文件", "subagent": "派子 agent 分头做", "todo_write": "更新待办清单", "web_search": "上网搜索", "web_fetch": "读网页"}
+
+
+def activity(session_id):
+    """从执行会话日志里读出：开始时间、步数、最近几步在做什么（取模型给每一步写的说明）。"""
+    hits = list((DSH_HOME / "sessions").glob(f"*/{session_id}/session.v4.jsonl.zstd")) if session_id else []
+    if not hits:
+        return None
+    try:
+        raw = subprocess.run(["zstd", "-dc", "--", str(hits[0])], capture_output=True, timeout=30).stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    steps, first = [], None
+    for line in raw.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        first = first or e.get("time")
+        if e.get("type") != "tool/call":
+            continue
+        d = e.get("data") or {}
+        name = d.get("name", "")
+        try:
+            args = json.loads(d.get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        if name == "bash":
+            what = "跑命令：" + (args.get("description") or one_line(args.get("command"), 60))
+        elif name == "skill":
+            what = "读技能 " + str(args.get("name", "")).replace("dsh-superagent-", "")
+        elif name == "orchestrator_ack":
+            what = "在群里确认：" + one_line(args.get("text"), 60)
+        elif name == "orchestrator_report":
+            what = "汇报：" + REPORT.get(args.get("state"), args.get("state") or "")
+        else:
+            what = TOOL_WORDS.get(name, "用工具 " + name)
+            if args.get("description"):
+                what += "：" + one_line(args["description"], 50)
+        steps.append((e.get("time"), what))
+    return {"start": first, "steps": steps}
+
+
+LINKS = {}
+
+
+def topic_links(tickets):
+    """工单 → 打开它所在话题（或原消息）的飞书链接。已经有话题的链接缓存住，还没有话题的每次重新查。"""
+    want = {}
+    for d in tickets:
+        key = ((d.get("threads") or [{}])[0] or {}).get("key", "")
+        parts = key.split(":")
+        if len(parts) == 3 and parts[0] == "feishu" and parts[2].startswith("om_"):
+            want[d["id"]] = parts[2]
+    todo = [m for m in set(want.values()) if "open_thread_id" not in LINKS.get(m, "")]
+    for i in range(0, len(todo), 20):
+        try:
+            out = lark("im", "+messages-mget", "--message-ids", ",".join(todo[i:i + 20]), "--no-reactions")
+            for m in (out.get("data") or {}).get("messages") or []:
+                if m.get("message_app_link"):
+                    LINKS[m["message_id"]] = m["message_app_link"]
+        except Exception:
+            pass
+    return {tid: LINKS[m] for tid, m in want.items() if m in LINKS}
+
+
+def ms_bj(ms):
+    return datetime.fromtimestamp(ms / 1000, SH).strftime("%H:%M") if ms else "—"
+
+
+def render():
+    state = api("state")
+    open_items = api("tickets?state=open&limit=50").get("items", [])
+    ended_items = api("tickets?state=ended&limit=30").get("items", [])
+    details = {}
+    for t in open_items + ended_items:
+        try:
+            details[t["id"]] = api("tickets/" + t["id"])
+        except Exception:
+            details[t["id"]] = t
+    links = topic_links(list(details.values()))
+    setup = state.get("setup", {})
+    errors = {k: v.get("detail", "") for k, v in state.get("health", {}).items() if v.get("state") == "error"}
+    load = state.get("load", {})
+    if setup.get("problem"):
+        health = "等待设置：" + setup["problem"].get("detail", "")
+    elif state.get("paused"):
+        health = "已暂停接新活"
+    elif errors:
+        health = "运行中，有部件报错"
+    else:
+        health = "正常运行"
+    try:
+        la = os.getloadavg()[0]
+        cpu = f"{la:.1f}/{os.cpu_count()} 核"
+    except OSError:
+        cpu = "—"
+    lines = [f"# {TITLE}", "", "{{UPDATED}}", "", "## 当前状态", "",
+             f"- 状态：{health}",
+             f"- 正在执行 {load.get('running', 0)} 件，排队 {load.get('queued', 0)} 件，最多同时 {load.get('maxWorkers', 0)} 件",
+             f"- 服务器负载：{cpu}"]
+    for k, v in errors.items():
+        lines.append(f"- 报错（{k}）：{one_line(v, 120)}")
+    # 三类开着的工单分开写：正在做的、在等人回复的、已经交付但对话还开着的。同一件事只出现一次。
+    working = [t for t in open_items if details[t["id"]].get("stage") in ("working", "queued")]
+    waiting = [t for t in open_items if details[t["id"]].get("stage") == "person"]
+    following = [t for t in open_items if t not in working and t not in waiting]
+    lines += ["", "## 正在做", ""]
+    if not working:
+        lines.append("现在没有正在做的事。")
+    for t in sorted(working, key=lambda x: x.get("createdAt", "")):
+        d = details[t["id"]]
+        where, public, who, title, report = describe(d)
+        stage = STAGE.get(d.get("stage"), d.get("stage") or "—")
+        if d.get("paused"):
+            stage += "（已被叫停，等人放开）"
+        lines += ["", f"### {one_line(title, 80)}", "",
+                  f"- 来自：{where} · {who} · {bj(d.get('createdAt'))} 开始"]
+        if not public:
+            lines.append(f"- 状态：{stage}")
+            continue
+        thread = (d.get("threads") or [{}])[0]
+        said = (thread.get("latest") or {}).get("preview") or thread.get("title")
+        if said:
+            lines.append(f"- 原话：{one_line(said, 160)}")
+        if t["id"] in links:
+            lines.append(f"- 话题：[打开话题]({links[t['id']]})")
+        act = activity(d.get("sessionId"))
+        acks = [s for _, s in (act or {}).get("steps", []) if s.startswith("在群里确认：")]
+        if acks:
+            lines.append("- 打算：" + acks[0][len("在群里确认："):])
+        if act and act["steps"]:
+            minutes = int((time.time() * 1000 - (act["start"] or time.time() * 1000)) / 60000)
+            last_t, last = act["steps"][-1]
+            lines.append(f"- 现在：{stage}，已进行 {minutes} 分钟、{len(act['steps'])} 步；最新一步（{ms_bj(last_t)}）{last}")
+            recent = [s for s in act["steps"] if not s[1].startswith("等后台命令")][-6:]
+            if recent:
+                lines.append("- 最近几步：")
+                lines += [f"  - {ms_bj(ts)} {s}" for ts, s in recent]
+        else:
+            lines.append(f"- 现在：{stage}，执行会话还没开始")
+        if report.get("summary") and report.get("state") == "progress":
+            lines.append("- 阶段汇报：" + one_line(report["summary"], 200))
+    if waiting:
+        lines += ["", "## 等人回复", "", "这些事做到一半，在等人回答一个问题或拍板。到原对话里引用大肥鱼的那条消息回复就能继续；不需要了就回「不用了」。", ""]
+        for t in sorted(waiting, key=lambda x: details[x["id"]].get("updatedAt", "")):
+            d = details[t["id"]]
+            where, public, who, title, report = describe(d)
+            since = d.get("updatedAt")
+            hours = (datetime.now(timezone.utc) - datetime.fromisoformat(since.replace("Z", "+00:00"))).total_seconds() / 3600 if since else 0
+            waited = f"{int(hours * 60)} 分钟" if hours < 1 else f"{hours:.0f} 小时"
+            stale = "，等了很久，可能已经不需要了" if hours >= 12 else ""
+            q = (d.get("attention") or {}).get("question") if public else None
+            link = f"（[打开话题]({links[t['id']]})）" if public and t["id"] in links else ""
+            lines.append(f"- {one_line(title, 60)}（{where}，{who}；{bj(since)} 起已等 {waited}{stale}）" + (f"：{one_line(q, 140)}" if q else "") + link)
+    if following:
+        lines += ["", "## 已交付，对话还开着", "", "结果已经发了，大肥鱼在等同一对话里的后续消息；有人接着说，它就接着做。", ""]
+        for t in sorted(following, key=lambda x: details[x["id"]].get("updatedAt", ""), reverse=True):
+            d = details[t["id"]]
+            where, public, who, title, report = describe(d)
+            link = f"（[打开话题]({links[t['id']]})）" if public and t["id"] in links else ""
+            lines.append(f"- {one_line(title, 60)}（{where}，{who}，{bj(d.get('updatedAt'))}）{link}")
+    lines += ["", "## 完成历史（最近 30 件）", ""]
+    if not ended_items:
+        lines.append("还没有完成的事。")
+    else:
+        lines += ["| 完成时间 | 来自 | 交办人 | 事项 | 结果 |", "| --- | --- | --- | --- | --- |"]
+        for t in sorted(ended_items, key=lambda x: (details[x["id"]].get("ended") or {}).get("at", ""), reverse=True):
+            d = details[t["id"]]
+            where, public, who, title, report = describe(d)
+            ended = d.get("ended") or {}
+            result = OUTCOME.get(ended.get("outcome"), ended.get("outcome") or REPORT.get(report.get("state"), "—"))
+            if public and report.get("summary"):
+                text = report["summary"]
+                if "给人看的回复" in text:   # 只摘发给人的那段，不摘内部报告
+                    text = text.split("给人看的回复", 1)[1].lstrip("#：:」 \n")
+                text = re.sub(r"\b(ou|oc|on|om)_[0-9a-z]{6,}", "（ID 略）", text)
+                result += "：" + one_line(text, 100)
+            item = one_line(title, 60).replace("|", "｜")
+            if public and t["id"] in links:
+                item = f"[{item}]({links[t['id']]})"
+            lines.append(f"| {bj(ended.get('at') or d.get('updatedAt'))} | {where} | {who} | {item} | {result.replace('|', '｜')} |")
+    lines += ["", "---", "", "这份文档由" + CONF["AGENT_NAME"] + "自动维护：每分钟检查一次，有变化就更新。私聊和其他群交办的事只显示时间和状态，不显示内容。"]
+    return "\n".join(lines).replace("|  |", "| — |")
+
+
+def lark(*args, stdin=None, cwd=None):
+    p = subprocess.run([LARK, *args], capture_output=True, text=True, timeout=120, cwd=cwd, input=stdin)
+    try:
+        out = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        out = {"ok": False, "error": (p.stdout + p.stderr)[-500:]}
+    if p.returncode != 0 or out.get("ok") is False:
+        raise RuntimeError(f"lark-cli {' '.join(args[:2])} 失败：{json.dumps(out.get('error', out), ensure_ascii=False)[:400]}")
+    return out
+
+
+def load_record():
+    try:
+        return json.loads(RECORD.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_record(rec):
+    RECORD.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
+
+
+def write(body, rec):
+    stamp = "更新于 " + datetime.now(SH).strftime("%Y-%m-%d %H:%M:%S") + "（北京时间）"
+    text = body.replace("{{UPDATED}}", stamp)
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "status.md").write_text(text, encoding="utf8")
+        if not rec.get("url"):
+            out = lark("docs", "+create", "--title", TITLE, "--doc-format", "markdown", "--content", "@status.md", cwd=tmp)
+            data = out.get("data", out)
+            doc = data.get("document") or data
+            url = doc.get("url") or data.get("url")
+            token = doc.get("document_id") or doc.get("doc_token") or data.get("document_id")
+            if not url and token:
+                url = "https://feishu.cn/docx/" + token
+            if not url:
+                raise RuntimeError("创建文档后没有拿到链接：" + json.dumps(out, ensure_ascii=False)[:300])
+            rec.update(url=url, created=datetime.now(SH).isoformat(timespec="seconds"))
+            save_record(rec)
+            lark("drive", "+member-add", "--token", url, "--member-type", "openid", "--member-id", OWNER, "--perm", "full_access", "--yes")
+            lark("drive", "+member-add", "--token", url, "--member-type", "openchat", "--member-id", SHARE_CHAT, "--perm", "view", "--yes")
+        else:
+            lark("docs", "+update", "--doc", rec["url"], "--command", "overwrite", "--doc-format", "markdown", "--content", "@status.md", cwd=tmp)
+    rec.update(hash=hashlib.sha256(body.encode()).hexdigest(), written=time.time())
+    save_record(rec)
+
+
+def once(force=False):
+    rec = load_record()
+    body = render()
+    h = hashlib.sha256(body.encode()).hexdigest()
+    if force or h != rec.get("hash") or time.time() - rec.get("written", 0) > HEARTBEAT or not rec.get("url"):
+        write(body, rec)
+        return True
+    return False
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "once"
+    if cmd == "preview":
+        print(render())
+    elif cmd == "url":
+        print(load_record().get("url") or "还没有创建，先运行 dafeiyu-status-doc once")
+    elif cmd == "once":
+        once(force=True)
+        print(load_record().get("url"))
+    elif cmd == "loop":
+        while True:
+            try:
+                once()
+            except Exception as e:  # 服务重启、飞书偶发失败时等下一轮
+                print(datetime.now(SH).strftime("%F %T"), "状态文档更新失败：", str(e)[:300], file=sys.stderr, flush=True)
+            time.sleep(60)
+    else:
+        print(__doc__)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

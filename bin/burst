@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""黄金体验：开临时服务器跑重活（小样的参考解 / 空提交验证、基线模型多次试跑、镜像构建），用完销毁。
+
+  burst types                                  可选机型和每小时价格
+  burst up <用途> [--type SA4.8XLARGE64] [--hours 8] [--disk 500] [--ticket 工单号] [--region ap-tokyo] [--no-harbor] [--dry-run]
+      开一台按量计费的临时机，装好 Docker 和本机同一份 harbor；到点由腾讯云自动销毁。
+      先在本机地域开（同一内网），配额或库存不够时自动换 BURST_REGIONS 里的下一个地域（走公网 SSH）。
+  burst ls                                     我开的临时机：状态、开了多久、到期时间、已花多少
+  burst push <机器> <本机路径> ...             把目录/文件同步到临时机的同一个路径（只限部署用户的家目录和 /tmp 下）
+  burst run <机器> [--name 任务名] [--cwd 目录] -- <命令>
+      在临时机后台跑命令，立即返回；日志在 ~/jobs/<任务名>.log，结束码在 ~/jobs/<任务名>.exit
+  burst jobs <机器> [--tail 15]                各任务在跑还是结束、结束码、日志最后几行、机器负载
+  burst sh <机器> -- <命令>                    跑一条短命令并等结果（120 秒内）
+  burst pull <机器> <临时机路径> [本机路径]     把结果拉回本机（默认同一路径）
+  burst down <机器> [<机器> ...]               销毁临时机（只能销毁本工具开的）
+  burst reap                                   销毁已过到期时间的临时机（兜底；腾讯云的定时销毁也会做）
+
+<机器> 写 ls 里的名字或名字里能唯一区分的一段（例如用途）。
+只开、只销毁带标签 goldexp=burst 的机器；数量、机型、时长有上限（agent.conf 里 BURST_*）。
+不读、不打印任何密钥：tccli 凭据由 dafeiyu-fleet 处理；登录用本机 state/burst 下专用的 SSH 密钥，开机时注入。
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import shlex
+import string
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+F = SourceFileLoader("dafeiyu_fleet", str(HERE / "dafeiyu-fleet")).load_module()
+CONF = F.CONF
+CloudError = F.CloudError
+REGIONS = [r.strip() for r in (CONF.get("BURST_REGIONS") or "ap-bangkok,ap-hongkong,ap-seoul,ap-tokyo").split(",") if r.strip()]
+REGION = REGIONS[0]   # 和本机同一地域，优先：走内网
+STATE = Path(CONF.get("STATE_DIR") or (HERE.parent.parent / "state")) / "burst"
+KEY = STATE / "id_ed25519"
+KNOWN = STATE / "known_hosts"
+TYPES = [t.strip() for t in (CONF.get("BURST_TYPES") or "SA4.4XLARGE32,SA4.8XLARGE64,SA4.8XLARGE128,SA4.16XLARGE128").split(",") if t.strip()]
+DEFAULT_TYPE = CONF.get("BURST_TYPE") or "SA4.8XLARGE64"
+MAX_MACHINES = int(CONF.get("BURST_MAX_MACHINES") or 2)
+MAX_HOURS = int(CONF.get("BURST_MAX_HOURS") or 24)
+MAX_DISK = int(CONF.get("BURST_MAX_DISK_GB") or 1000)
+HARBOR_VENV = CONF.get("BURST_HARBOR_VENV") or (os.path.dirname(os.path.dirname(CONF["HARBOR"])) if CONF.get("HARBOR") else "/data/tb/skill-eval-20261112/venv")
+HOME_ROOT = str(Path.home()) + "/"
+ALLOWED_ROOTS = (HOME_ROOT, "/tmp/")
+TAG = ("goldexp", "burst")
+SH = timezone(timedelta(hours=8))
+STATES = F.STATES
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def fmt(dt):
+    return dt.astimezone(SH).strftime("%m-%d %H:%M")
+
+
+def parse_t(s):
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+# ---------- 腾讯云 ----------
+
+def host_instance():
+    try:
+        iid = subprocess.run(["curl", "-s", "-m", "3", "http://metadata.tencentyun.com/latest/meta-data/instance-id"],
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        iid = ""
+    if not iid.startswith("ins-"):
+        return None
+    return F.tccli("cvm", "DescribeInstances", "--region", REGION, "--InstanceIds", json.dumps([iid]))["InstanceSet"][0]
+
+
+def ubuntu_image(region):
+    page = F.tccli("cvm", "DescribeImages", "--region", region, "--Limit", "100", "--Filters", json.dumps(
+        [{"Name": "image-type", "Values": ["PUBLIC_IMAGE"]}, {"Name": "platform", "Values": ["Ubuntu"]}]))
+    for i in page.get("ImageSet") or []:
+        if i["ImageName"] == "Ubuntu Server 24.04 LTS 64位":
+            return i["ImageId"]
+    raise CloudError(f"{region} 找不到公共镜像 Ubuntu Server 24.04 LTS 64位。")
+
+
+def network(region):
+    """在本机地域：和本机同一个可用区、私有网络、子网、安全组、镜像，SSH 走内网。
+    在别的地域：借用该地域最新一台机器的可用区、网络和安全组（要放行 22 端口），用公共 Ubuntu 24.04 镜像，SSH 走公网。"""
+    if region == REGION:
+        m = host_instance()
+        if m:
+            return dict(zone=m["Placement"]["Zone"], vpc=m["VirtualPrivateCloud"]["VpcId"], subnet=m["VirtualPrivateCloud"]["SubnetId"],
+                        sg=(m.get("SecurityGroupIds") or [""])[0], image=m["ImageId"], private=True)
+    page = F.tccli("cvm", "DescribeInstances", "--region", region, "--Limit", "100")
+    cands = sorted(page.get("InstanceSet") or [], key=lambda m: m.get("CreatedTime") or "", reverse=True)
+    for m in cands:
+        for sg in m.get("SecurityGroupIds") or []:
+            pol = F.tccli("vpc", "DescribeSecurityGroupPolicies", "--region", region, "--SecurityGroupId", sg)
+            ok = any(x.get("Action") == "ACCEPT" and x.get("Protocol", "").lower() in ("tcp", "all")
+                     and (x.get("Port") in ("22", "ALL", "all") or "22" in str(x.get("Port", "")).split(","))
+                     and x.get("CidrBlock") == "0.0.0.0/0"
+                     for x in (pol.get("SecurityGroupPolicySet") or {}).get("Ingress", []))
+            if ok:
+                return dict(zone=m["Placement"]["Zone"], vpc=m["VirtualPrivateCloud"]["VpcId"], subnet=m["VirtualPrivateCloud"]["SubnetId"],
+                            sg=sg, image=ubuntu_image(region), private=False)
+    raise CloudError(f"{region} 没找到能借用的网络（要有一台机器的安全组放行 22 端口）。")
+
+
+def mine():
+    rows = []
+    for region in REGIONS:
+        rows += _mine(region)
+    return rows
+
+
+def _mine(region):
+    page = F.tccli("cvm", "DescribeInstances", "--region", region, "--Limit", "100",
+                   "--Filters", json.dumps([{"Name": "tag:" + TAG[0], "Values": [TAG[1]]}]))
+    rows = []
+    for m in page.get("InstanceSet") or []:
+        tags = {t["Key"]: t["Value"] for t in m.get("Tags") or []}
+        if tags.get(TAG[0]) != TAG[1]:
+            continue
+        rows.append(dict(id=m["InstanceId"], name=m["InstanceName"], state=m["InstanceState"], type=m["InstanceType"],
+                         cpu=m["CPU"], mem=m["Memory"], region=region,
+                         ip=((m.get("PrivateIpAddresses") if region == REGION else m.get("PublicIpAddresses")) or [None])[0],
+                         created=m.get("CreatedTime"), tags=tags))
+    return rows
+
+
+def pick(target, rows=None):
+    rows = mine() if rows is None else rows
+    live = [r for r in rows if r["state"] not in ("SHUTDOWN", "TERMINATING")]
+    hit = [r for r in live if target in (r["id"], r["name"])] or [r for r in live if target in r["name"]]
+    if len(hit) != 1:
+        raise CloudError(f"按「{target}」在我开的临时机里找到 {len(hit)} 台。"
+                         + ("现有：" + "、".join(r["name"] for r in live) if live else "现在没有临时机。"))
+    return hit[0]
+
+
+def hourly(itype, region=None):
+    page = F.tccli("cvm", "DescribeZoneInstanceConfigInfos", "--region", region or REGION, "--Filters", json.dumps(
+        [{"Name": "instance-charge-type", "Values": ["POSTPAID_BY_HOUR"]}, {"Name": "instance-type", "Values": [itype]}]))
+    for c in page.get("InstanceTypeQuotaSet") or []:
+        p = c.get("Price") or {}
+        price = p.get("UnitPriceDiscount") or p.get("UnitPrice")
+        if price:
+            return float(price), c.get("Status"), c["Cpu"], c["Memory"]
+    return None, None, None, None
+
+
+# ---------- SSH ----------
+
+def ensure_key():
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not KEY.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "burst", "-f", str(KEY)], check=True)
+    return (KEY.with_suffix(".pub")).read_text().strip()
+
+
+def ssh_base(ip):
+    return ["ssh", "-i", str(KEY), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={KNOWN}", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", f"ubuntu@{ip}"]
+
+
+def ssh(m, command, timeout=120, check=False):
+    p = subprocess.run(ssh_base(m["ip"]) + [command], capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise CloudError(f"在 {m['name']} 上执行失败（{p.returncode}）：{(p.stderr or p.stdout).strip()[-400:]}")
+    return p
+
+
+def rsync(src, dst, ip, to_remote=True, extra=()):
+    e = " ".join(shlex.quote(x) for x in ssh_base(ip)[:-1])
+    args = ["rsync", "-a", "--partial", *extra, "-e", e]
+    args += [src, f"ubuntu@{ip}:{dst}"] if to_remote else [f"ubuntu@{ip}:{src}", dst]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def check_path(p):
+    p = os.path.abspath(p)
+    if not (p + "/").startswith(ALLOWED_ROOTS):
+        raise CloudError(f"只同步 {HOME_ROOT} 和 /tmp 下的路径，{p} 不行。")
+    return p
+
+
+USERDATA = """#!/bin/bash
+exec > /var/log/burst-init.log 2>&1
+set -x
+U=ubuntu
+id $U || useradd -m -s /bin/bash $U
+install -d -m 700 -o $U -g $U /home/$U/.ssh
+echo '{pub}' >> /home/$U/.ssh/authorized_keys
+chown $U:$U /home/$U/.ssh/authorized_keys; chmod 600 /home/$U/.ssh/authorized_keys
+echo "$U ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-dafeiyu; chmod 440 /etc/sudoers.d/90-dafeiyu
+sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config; systemctl reload ssh || true
+export DEBIAN_FRONTEND=noninteractive
+for i in 1 2 3; do apt-get update -y && apt-get install -y docker.io docker-compose-v2 docker-buildx rsync tmux python3-venv && break; sleep 10; done
+usermod -aG docker $U
+systemctl enable --now docker
+install -d -o $U -g $U /data/tb /home/$U/jobs {home}
+docker info >/dev/null && docker compose version && docker buildx version && touch /var/lib/dafeiyu-ready
+"""
+
+
+def password():
+    # 腾讯云要求开机时给登录方式；这里随机生成、不保存、不打印，实际只用 SSH 密钥登录（开机脚本里关掉了密码登录）。
+    a = string.ascii_letters + string.digits
+    return "".join(secrets.choice(a) for _ in range(20)) + "Aa1!" + secrets.choice("()`~!@#$%^&*-+=_|{}[]:;',.?/")
+
+
+# ---------- 命令 ----------
+
+def cmd_types(a):
+    print(f"地域 {REGION}（首选，走内网），按量计费，每小时单价（腾讯云接口报价，币种同账号账单）：")
+    for t in TYPES:
+        price, status, cpu, mem = hourly(t)
+        mark = "（默认）" if t == DEFAULT_TYPE else ""
+        print(f"- {t}{mark}：{cpu} 核 {mem} GB，{price if price is not None else '?'}/小时，{'可买' if status == 'SELL' else status or '查不到'}")
+    print(f"上限：同时 {MAX_MACHINES} 台，每台最长 {MAX_HOURS} 小时，系统盘最大 {MAX_DISK} GB。")
+
+
+def cmd_up(a):
+    slug = re.sub(r"[^a-z0-9-]+", "-", a.purpose.lower()).strip("-")[:30] or "job"
+    if a.type not in TYPES:
+        raise CloudError(f"机型 {a.type} 不在允许范围（{', '.join(TYPES)}）。要更大的先问子谦。")
+    if not 1 <= a.hours <= MAX_HOURS:
+        raise CloudError(f"时长要在 1 到 {MAX_HOURS} 小时之间。")
+    if not 50 <= a.disk <= MAX_DISK:
+        raise CloudError(f"系统盘要在 50 到 {MAX_DISK} GB 之间。")
+    live = [r for r in mine() if r["state"] not in ("SHUTDOWN", "TERMINATING")]
+    if len(live) >= MAX_MACHINES:
+        raise CloudError(f"已经有 {len(live)} 台临时机（{'、'.join(r['name'] for r in live)}），到上限了。先复用或 down 掉。")
+    pub = ensure_key()
+    t0 = now()
+    expire = (t0 + timedelta(hours=a.hours)).replace(microsecond=0)
+    name = f"goldexp-tmp-{slug}-{t0.astimezone(SH):%m%d%H%M}"
+    tags = [{"Key": TAG[0], "Value": TAG[1]}, {"Key": "goldexp-purpose", "Value": slug},
+            {"Key": "goldexp-expires", "Value": expire.strftime("%Y-%m-%dT%H:%M:%SZ")}]
+    if a.ticket:
+        tags.append({"Key": "goldexp-ticket", "Value": a.ticket[:60]})
+    regions = [a.region] if a.region else REGIONS
+    tried = []
+    for region in regions:
+        price, status, cpu, mem = hourly(a.type, region)
+        if status != "SELL":
+            tried.append(f"{region} 没货")
+            continue
+        net = network(region)
+        args = ["cvm", "RunInstances", "--region", region, "--InstanceChargeType", "POSTPAID_BY_HOUR",
+                "--Placement", json.dumps({"Zone": net["zone"]}), "--InstanceType", a.type, "--ImageId", net["image"],
+                "--SystemDisk", json.dumps({"DiskType": "CLOUD_BSSD", "DiskSize": a.disk}),
+                "--VirtualPrivateCloud", json.dumps({"VpcId": net["vpc"], "SubnetId": net["subnet"]}),
+                "--InternetAccessible", json.dumps({"InternetChargeType": "TRAFFIC_POSTPAID_BY_HOUR", "InternetMaxBandwidthOut": 100,
+                                                    "PublicIpAssigned": True}),
+                "--InstanceCount", "1", "--InstanceName", name, "--SecurityGroupIds", json.dumps([net["sg"]]),
+                "--LoginSettings", json.dumps({"Password": password()}),
+                "--UserData", base64.b64encode(USERDATA.format(pub=pub, home=HOME_ROOT.rstrip("/")).encode()).decode(),
+                "--TagSpecification", json.dumps([{"ResourceType": "instance", "Tags": tags}]),
+                "--ActionTimer", json.dumps({"TimerAction": "TerminateInstances",
+                                             "ActionTime": expire.strftime("%Y-%m-%dT%H:%M:%SZ")}),
+                "--DryRun", "True" if a.dry_run else "False"]
+        try:
+            res = F.tccli(*args)
+        except CloudError as e:
+            if a.dry_run and "DryRunOperation" in str(e):
+                res = {}
+            elif "InstanceQuota" in str(e) or "NoAvailableZone" in str(e) or "ResourceInsufficient" in str(e) or "SoldOut" in str(e):
+                tried.append(f"{region} 配额或库存不够（{str(e).split('message:')[-1].split(' requestId')[0][:80]}）")
+                continue
+            else:
+                raise
+        break
+    else:
+        raise CloudError("开不出来：" + "；".join(tried) + "。换小一点的机型（types 看可选），还不行就问子谦（要清理关机的按量机器或提配额）。")
+    via = "内网" if net["private"] else "公网"
+    iid = (res.get("InstanceIdSet") or [None])[0]
+    if a.dry_run or not iid:
+        print(("预检通过：" if a.dry_run else "腾讯云没有返回实例号：") + f"{region} {a.type}（{cpu} 核 {mem} GB，约 {price}/小时，SSH 走{via}）。"
+              + ("".join("先试了：" + "；".join(tried) + "。") if tried else "")
+              + ("没有真的开机。" if a.dry_run else json.dumps(res, ensure_ascii=False)[:300]))
+        return
+    print(("先试了：" + "；".join(tried) + "。" if tried else "") + f"已下单：{region} {name}（{iid}），{a.type} {cpu} 核 {mem} GB，约 {price}/小时；腾讯云会在 {fmt(expire)}（北京时间）自动销毁。")
+    sys.stdout.flush()
+    m = None
+    for _ in range(60):
+        time.sleep(10)
+        try:
+            m = pick(iid)
+        except CloudError:
+            continue
+        if m["state"] == "RUNNING" and m["ip"]:
+            break
+        if m["state"] == "LAUNCH_FAILED":
+            raise CloudError(f"{name} 创建失败。")
+    else:
+        raise CloudError(f"{name} 10 分钟还没进入运行中，用 ls 看状态；不用了就 down。")
+    print(f"已开机，{via} {m['ip']}。等它装好 Docker…")
+    sys.stdout.flush()
+    for _ in range(60):
+        try:
+            if ssh(m, "test -f /var/lib/dafeiyu-ready && echo ok", timeout=30).stdout.strip() == "ok":
+                break
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(10)
+    else:
+        tail = ssh(m, "sudo tail -5 /var/log/burst-init.log", timeout=30).stdout
+        raise CloudError(f"{name} 10 分钟内没装好 Docker。初始化日志最后几行：\n{tail}")
+    if not a.no_harbor and os.path.isdir(HARBOR_VENV):
+        p = rsync(HARBOR_VENV + "/", HARBOR_VENV + "/", m["ip"], extra=("--mkpath",))
+        if p.returncode != 0:
+            raise CloudError("同步 harbor 失败：" + p.stderr.strip()[-300:])
+        ver = ssh(m, f"{HARBOR_VENV}/bin/harbor --version 2>&1 | tail -1").stdout.strip()
+        print(f"harbor 已装好：{HARBOR_VENV}/bin/harbor（{ver}）")
+    print(f"就绪：{name}。用完记得 burst down {name}。")
+
+
+def cmd_ls(a):
+    rows = [r for r in mine() if r["state"] not in ("TERMINATING",)]
+    t = now()
+    if not rows:
+        print(f"截至 {fmt(t)}，{'、'.join(REGIONS)} 都没有黄金体验开的临时机。")
+        return
+    print(f"截至 {fmt(t)}（北京时间），大肥鱼开的临时机 {len(rows)} 台：")
+    for r in rows:
+        created = parse_t(r["created"]) if r.get("created") else t
+        hrs = (t - created).total_seconds() / 3600
+        price = hourly(r["type"], r["region"])[0]
+        exp = r["tags"].get("goldexp-expires")
+        cost = f"，已花约 {price * hrs:.1f}" if price else ""
+        print(f"- {r['name']}（{r['region']}，{r['id']}）：{STATES.get(r['state'], r['state'])}，{r['type']} {r['cpu']} 核，{'内网' if r['region'] == REGION else '公网'} {r['ip']}，"
+              f"开了 {hrs:.1f} 小时{cost}，到期 {fmt(parse_t(exp)) if exp else '未设'}，用途 {r['tags'].get('goldexp-purpose', '?')}"
+              + (f"，工单 {r['tags']['goldexp-ticket']}" if r['tags'].get('goldexp-ticket') else ""))
+
+
+def cmd_push(a):
+    m = pick(a.machine)
+    for p in a.paths:
+        p = check_path(p)
+        src = p + "/" if os.path.isdir(p) else p
+        r = rsync(src, src, m["ip"], extra=("--mkpath", "--delete") if os.path.isdir(p) else ("--mkpath",))
+        if r.returncode != 0:
+            raise CloudError(f"同步 {p} 失败：{r.stderr.strip()[-300:]}")
+        size = subprocess.run(["du", "-sh", p], capture_output=True, text=True).stdout.split("\t")[0]
+        print(f"已同步 {p}（{size}）到 {m['name']} 的同一路径")
+
+
+def cmd_pull(a):
+    m = pick(a.machine)
+    src = check_path(a.remote)
+    dst = check_path(a.local or a.remote)
+    isdir = ssh(m, f"test -d {shlex.quote(src)} && echo d").stdout.strip() == "d"
+    if isdir:
+        os.makedirs(dst, exist_ok=True)
+    else:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+    r = rsync(src + ("/" if isdir else ""), dst + ("/" if isdir else ""), m["ip"], to_remote=False)
+    if r.returncode != 0:
+        raise CloudError(f"拉回 {src} 失败：{r.stderr.strip()[-300:]}")
+    print(f"已拉回 {m['name']}:{src} → 本机 {dst}")
+
+
+def cmd_run(a):
+    m = pick(a.machine)
+    if not a.command:
+        raise CloudError("要写命令：burst run <机器> -- <命令>")
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", a.name or f"job-{now().astimezone(SH):%H%M%S}")
+    cmd = " ".join(a.command) if len(a.command) > 1 else a.command[0]
+    cwd = check_path(a.cwd) if a.cwd else "/home/ubuntu"
+    inner = f"cd {shlex.quote(cwd)} && ( {cmd} ); echo $? > ~/jobs/{name}.exit"
+    remote = (f"mkdir -p ~/jobs; rm -f ~/jobs/{name}.exit; echo {shlex.quote(cmd)} > ~/jobs/{name}.cmd; "
+              f"setsid nohup bash -lc {shlex.quote(inner)} > ~/jobs/{name}.log 2>&1 < /dev/null & echo started")
+    p = ssh(m, remote, check=True)
+    print(f"已在 {m['name']} 后台开始任务 {name}：{cmd}\n日志 ~/jobs/{name}.log；用 burst jobs {m['name']} 看进度。")
+
+
+def cmd_jobs(a):
+    m = pick(a.machine)
+    script = f"""cd ~/jobs 2>/dev/null || {{ echo '还没有任务'; exit; }}
+for c in $(ls -t *.cmd 2>/dev/null); do n=${{c%.cmd}}
+  if [ -f $n.exit ]; then s="已结束，结束码 $(cat $n.exit)"; else s="在跑"; fi
+  echo "== $n：$s；命令：$(cat $c | cut -c1-200)；日志最后更新 $(( ($(date +%s) - $(stat -c %Y $n.log)) / 60 )) 分钟前"
+  tail -n {a.tail} $n.log | cut -c1-300
+done
+echo "== 机器"; uptime; free -g | sed -n 2p; df -h / | tail -1; docker ps --format '{{{{.Names}}}}  {{{{.Status}}}}' | head -10"""
+    p = ssh(m, script, timeout=60)
+    print(f"{m['name']}（{fmt(now())}）：")
+    print(p.stdout.rstrip() or p.stderr.strip())
+
+
+def cmd_sh(a):
+    m = pick(a.machine)
+    cmd = " ".join(a.command) if len(a.command) > 1 else (a.command[0] if a.command else "")
+    try:
+        p = ssh(m, cmd, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise CloudError("120 秒没跑完。长任务用 run 放后台。")
+    sys.stdout.write(p.stdout[-20000:])
+    sys.stderr.write(p.stderr[-4000:])
+    sys.exit(p.returncode)
+
+
+def terminate(rows, why):
+    for r in rows:
+        if r["tags"].get(TAG[0]) != TAG[1] or not r["name"].startswith("goldexp-tmp-"):
+            raise CloudError(f"{r['name']} 不是大肥鱼开的临时机，不能销毁。")
+    if not rows:
+        return
+    for region in sorted({r["region"] for r in rows}):
+        F.tccli("cvm", "TerminateInstances", "--region", region, "--InstanceIds",
+                json.dumps([r["id"] for r in rows if r["region"] == region]))
+    for r in rows:
+        created = parse_t(r["created"]) if r.get("created") else now()
+        hrs = (now() - created).total_seconds() / 3600
+        price = hourly(r["type"], r["region"])[0]
+        print(f"已销毁 {r['name']}（{r['id']}）{why}：用了 {hrs:.1f} 小时" + (f"，约 {price * hrs:.1f}" if price else ""))
+
+
+def cmd_down(a):
+    rows = mine()
+    terminate([pick(t, rows) for t in a.machines], "")
+
+
+def cmd_reap(a):
+    t = now()
+    old = [r for r in mine() if r["state"] not in ("SHUTDOWN", "TERMINATING") and r["tags"].get("goldexp-expires")
+           and parse_t(r["tags"]["goldexp-expires"]) <= t]
+    terminate(old, "（已过到期时间）")
+    if not old and not a.quiet:
+        print("没有过期的临时机。")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("types")
+    p = sub.add_parser("up"); p.add_argument("purpose"); p.add_argument("--type", default=DEFAULT_TYPE)
+    p.add_argument("--hours", type=int, default=8); p.add_argument("--disk", type=int, default=500)
+    p.add_argument("--ticket"); p.add_argument("--region"); p.add_argument("--no-harbor", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    sub.add_parser("ls")
+    p = sub.add_parser("push"); p.add_argument("machine"); p.add_argument("paths", nargs="+")
+    p = sub.add_parser("pull"); p.add_argument("machine"); p.add_argument("remote"); p.add_argument("local", nargs="?")
+    p = sub.add_parser("run"); p.add_argument("machine"); p.add_argument("--name"); p.add_argument("--cwd")
+    p = sub.add_parser("jobs"); p.add_argument("machine"); p.add_argument("--tail", type=int, default=15)
+    p = sub.add_parser("sh"); p.add_argument("machine")
+    p = sub.add_parser("down"); p.add_argument("machines", nargs="+")
+    p = sub.add_parser("reap"); p.add_argument("--quiet", action="store_true")
+    argv, command = sys.argv[1:], []
+    if "--" in argv:   # run / sh：-- 后面整段是要在临时机上执行的命令
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    a.command = command
+    try:
+        {"types": cmd_types, "up": cmd_up, "ls": cmd_ls, "push": cmd_push, "pull": cmd_pull, "run": cmd_run,
+         "jobs": cmd_jobs, "sh": cmd_sh, "down": cmd_down, "reap": cmd_reap}[a.cmd](a)
+    except CloudError as e:
+        print("出错：" + str(e), file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

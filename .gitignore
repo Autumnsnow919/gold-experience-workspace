@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+onboard-*/
+
+/agent.conf
+.env
+*.env
+!.env.example
+*.pem
+*.csv
+/state/
+/dsh-home/

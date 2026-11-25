@@ -1,0 +1,5 @@
+#!/bin/sh
+# 大肥鱼：DSH 启动时会"打开浏览器"访问带一次性令牌的管理面板地址。服务器上没有浏览器，
+# 这里把地址存进只有本人可读的文件，供 dafeiyu panel 显示。
+umask 077
+printf '%s\n' "$1" > "${DAFEIYU_STATE:-$(dirname "$0")/../../state}/panel-url"

@@ -42,7 +42,9 @@ FEISHU = {
     "readPageSize": 20,
     "linkTimeoutMs": 5000,
     # 主工作群和研发组（新）收全部消息，以便判断不 @ 时是不是在叫{{AGENT_NAME}}；其他群只在被 @ 时接收；私聊开启。
-    "chats": [c for c in (WORK_CHAT, RND_CHAT) if c["chatId"]],
+    # OPEN_CHATS 里的群：只在被 @ 时接收，但不在名单上的人 @ 也交给判断（见下面 admission）。
+    "chats": [c for c in (WORK_CHAT, RND_CHAT) if c["chatId"]]
+             + [{"chatId": c.strip(), "name": "", "listen": "mentions"} for c in CONF.get("OPEN_CHATS", "").split(";") if c.strip()],
     "directMessages": True,
     "otherChats": "mentions",
 }

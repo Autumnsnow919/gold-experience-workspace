@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""大肥鱼：在飞书「题库检索」多维表格里找题（全量检索，不会只看第一页）。只读。
+
+题库：https://data4agi.feishu.cn/base/Rv91bLpTKazPfZsBozOcoIXXn3d （10,069 个历史题目簇，基准 2026-11-06）
+说明：https://data4agi.feishu.cn/docx/FX42doEd9o84XQxjnvOcH7yxnhf
+
+  dafeiyu-tiku sync                      把 6 张表整表拉到本机缓存（约 30 秒）；缓存超过 12 小时，其他命令会自动先同步
+  dafeiyu-tiku search [关键词 ...] [筛选] [--limit 20] [--csv 文件] [--ids]
+      关键词：都要出现（不分大小写；英文按词首匹配，lean 不会命中 clean），在题目ID、题目名、描述、领域、标签、出题方、产品线、甲方、交付去向里找；
+              题目名里的 _ - 当空格，「lean proof」能找到 lean_proof_xxx。写成 a|b 表示 a 或 b。
+      筛选（可叠加，值按「包含」匹配，写成 a|b 表示任一）：
+        --line 产品线  --author 出题方  --client 甲方  --domain 领域  --tag 标签  --rollout Rollout证据分类
+        --quality 质量  --tier 历史难度档（T0..T3）  --where 字段=值（任意字段，可重复；字段!=值 表示排除）
+        --model 模型名  按「逐模型原始结果汇总」里的模型试跑筛：加 --solved 只要这个模型做出过的，--unsolved 只要
+                        有效 trial ≥ --min-trials（默认 1）且一次没做出的
+        --delivered / --undelivered   甲方交付关系表里有 / 没有记录
+      结果：先报命中总数和按产品线、出题方的分布，再列前 --limit 条；--csv 把全部命中写成 CSV（含批量下载要的四列）。
+  dafeiyu-tiku show <题目ID 或 题目名>     一道题的全部字段、逐模型结果、甲方交付关系
+  dafeiyu-tiku stats --by 字段 [同 search 的关键词和筛选]   按某个字段计数（比如 --by 产品线、--by 出题方、--by 领域）
+  dafeiyu-tiku values <字段>             这个字段有哪些取值、各多少条（筛选前先看准写法）
+
+缓存在 <部署目录>/state/knowledge/tiku/，只在本机，不进 Git。下载地址是带签名的临时链接（这一批 2026-11-18 23:47 已过期），
+只发给有授权的人，不贴到群里。
+"""
+import argparse
+import csv
+import json
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "deploy"))
+import agentconf  # noqa: E402
+
+CONF = agentconf.load()
+BASE_TOKEN = CONF.get("TIKU_BASE_TOKEN") or "Rv91bLpTKazPfZsBozOcoIXXn3d"
+BASE_URL = f"https://data4agi.feishu.cn/base/{BASE_TOKEN}"
+LARK = CONF.get("LARK_BOT_CLI") or str(Path.home() / ".local/bin/lark-bot")
+CACHE = ROOT.parent / "state" / "knowledge" / "tiku"
+SH = timezone(timedelta(hours=8))
+MAX_AGE = 12 * 3600
+TABLES = {
+    "main": "题库检索",
+    "models": "逐模型原始结果汇总",
+    "scores": "模型成绩明细",
+    "clients": "甲方交付关系",
+    "gate": "Gate规则待配置",
+    "coverage": "证据检查覆盖",
+}
+TEXT_FIELDS = ["题目ID", "题目名", "描述", "领域", "标签", "出题方", "产品线", "甲方（历史记录）", "交付去向原文", "题包作者声明（底层metadata）"]
+SHOW_COLS = ["题目ID", "题目名", "产品线", "出题方", "领域", "Rollout证据分类", "历史各模型（可能跨版本）"]
+CSV_COLS = ["题目ID", "题目名", "产品线", "出题方", "甲方（历史记录）", "交付状态", "领域", "标签", "描述", "Rollout证据分类",
+            "规范版本模型成绩", "历史各模型（可能跨版本）", "历史难度档（非重新判级）", "质量（历史索引）",
+            "COS对象键", "题包字节", "下载地址", "链接到期时间"]
+
+
+SEP = " ‖ "   # 多选字段在缓存里的分隔
+# 飞书表格把很多单个取值按逗号、分号拆成了多选项（如「研发组（TBS 合成管线，邓子谦等）」）；只有下面这些是真的多值，
+# 计数时拆开、显示时用「；」连；其余字段拼回原样（用「，」连）。
+MULTI = {"失败观测模型（不等于下界）", "成功观测模型（不等于上界）", "甲方（历史记录）", "复核标记", "同版本汇总冲突", "交付去向原文"}
+
+
+def flat(v):
+    if isinstance(v, list):
+        return SEP.join(flat(x) for x in v)
+    if isinstance(v, dict):
+        return v.get("text") or v.get("name") or v.get("link") or json.dumps(v, ensure_ascii=False)
+    return "" if v is None else str(v)
+
+
+# ---------- 同步 ----------
+def lark_tables():
+    p = subprocess.run([LARK, "base", "+table-list", "--base-token", BASE_TOKEN], capture_output=True, text=True, timeout=60)
+    try:
+        return {t["name"]: t for t in json.loads(p.stdout)["data"]["tables"]}
+    except Exception:
+        raise SystemExit("读不到题库多维表格（机器人可能没有这个表格的权限）：" + (p.stdout + p.stderr).strip()[-300:])
+
+
+def pull(table_id, name):
+    rows, offset = [], 0
+    tmp = CACHE / ".pull"
+    tmp.mkdir(parents=True, exist_ok=True)
+    while True:
+        out = f"page-{table_id}-{offset}.ndjson"
+        p = subprocess.run([LARK, "base", "+record-list", "--base-token", BASE_TOKEN, "--table-id", table_id, "--limit", "2000",
+                            "--offset", str(offset), "--output", out, "--overwrite"], capture_output=True, text=True, timeout=300, cwd=tmp)
+        f = tmp / out
+        if p.returncode != 0 or not f.exists():
+            raise SystemExit(f"拉取「{name}」失败：" + (p.stdout + p.stderr).strip()[-300:])
+        page = [json.loads(line) for line in f.read_text(encoding="utf8").splitlines() if line.strip()]
+        f.unlink()
+        (tmp / out.replace(".ndjson", ".manifest.json")).unlink(missing_ok=True)
+        rows += [{k: flat(v) for k, v in r.items()} for r in page]
+        if len(page) < 2000:
+            return rows
+        offset += len(page)
+
+
+def sync(quiet=False):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    (CACHE / ".gitignore").write_text("*\n")
+    live = lark_tables()
+    meta = {"synced_at": datetime.now(SH).isoformat(timespec="seconds"), "base": BASE_URL, "tables": {}}
+    for key, name in TABLES.items():
+        t = live.get(name)
+        if not t:
+            meta["tables"][key] = {"name": name, "missing": True}
+            continue
+        rows = pull(t["id"], name)
+        with open(CACHE / f"{key}.jsonl", "w", encoding="utf8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        meta["tables"][key] = {"name": name, "id": t["id"], "rows": len(rows), "expected": t.get("records_count")}
+    (CACHE / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    if not quiet:
+        print(f"已同步（{meta['synced_at']}）：" + "，".join(
+            f"{v['name']} {v.get('rows', '缺')} 行" + ("（表格显示 %s 行，对不上）" % v["expected"] if v.get("expected") not in (None, v.get("rows")) else "")
+            for v in meta["tables"].values()))
+    return meta
+
+
+def load(key):
+    meta_f = CACHE / "meta.json"
+    fresh = meta_f.exists() and time.time() - meta_f.stat().st_mtime < MAX_AGE
+    if not fresh:
+        try:
+            sync(quiet=True)
+        except SystemExit as e:
+            if not (CACHE / f"{key}.jsonl").exists():
+                raise
+            print(f"注意：同步失败，用的是上次的缓存。{e}", file=sys.stderr)
+    f = CACHE / f"{key}.jsonl"
+    if not f.exists():
+        return []
+    return [json.loads(line) for line in f.read_text(encoding="utf8").splitlines() if line.strip()]
+
+
+def meta():
+    try:
+        return json.loads((CACHE / "meta.json").read_text())
+    except Exception:
+        return {}
+
+
+# ---------- 匹配 ----------
+def whole(v, field=""):
+    return (v or "").replace(SEP, "；" if field in MULTI else "，")
+
+
+def show(v, field=""):
+    return whole(v, field).replace("|", "/").replace("\n", " ")
+
+
+def norm(s):
+    return re.sub(r"[_\-/]+", " ", s.lower())
+
+
+def hit(alt, text):
+    a = norm(alt).strip()
+    if not a:
+        return False
+    if re.fullmatch(r"[a-z0-9 .+#]+", a):   # 英文按词首匹配：lean 能找到 lean proof、leaning，找不到 clean
+        return re.search(r"(?<![a-z0-9])" + re.escape(a), text) is not None
+    return a in text
+
+
+def any_in(alts, text):
+    return any(hit(a, text) for a in alts.split("|"))
+
+
+def matches(r, a):
+    hay = norm(" ".join(r.get(k, "") for k in TEXT_FIELDS))
+    for term in a.terms:
+        if not any_in(term, hay):
+            return False
+    for opt, field in (("line", "产品线"), ("author", "出题方"), ("client", "甲方（历史记录）"), ("domain", "领域"), ("tag", "标签"),
+                       ("rollout", "Rollout证据分类"), ("quality", "质量（历史索引）"), ("tier", "历史难度档（非重新判级）")):
+        v = getattr(a, opt, None)
+        if v and not any_in(v, norm(r.get(field, ""))):
+            return False
+    for w in a.where or []:
+        neg = "!=" in w
+        k, _, v = w.partition("!=" if neg else "=")
+        hit = any_in(v.strip(), norm(r.get(k.strip(), "")))
+        if hit == neg:
+            return False
+    return True
+
+
+def model_filter(a):
+    if not a.model:
+        return None
+    ok = set()
+    for r in load("models"):
+        if "模型试跑" not in r.get("试验类型", ""):
+            continue
+        if not any_in(a.model, norm(r.get("模型原名", "") + " " + r.get("Agent", ""))):
+            continue
+        succ = int(float(r.get("成功数") or 0)); trials = int(float(r.get("有效二元trial数") or 0))
+        if a.solved and succ > 0:
+            ok.add(r["题目ID"])
+        elif a.unsolved and succ == 0 and trials >= a.min_trials:
+            ok.add(r["题目ID"])
+        elif not a.solved and not a.unsolved:
+            ok.add(r["题目ID"])
+    if a.unsolved:   # 同一题别的配置做出过，就不算「没做出」
+        for r in load("models"):
+            if "模型试跑" in r.get("试验类型", "") and any_in(a.model, norm(r.get("模型原名", "") + " " + r.get("Agent", ""))) \
+                    and int(float(r.get("成功数") or 0)) > 0:
+                ok.discard(r["题目ID"])
+    return ok
+
+
+def select(a):
+    rows = [r for r in load("main") if matches(r, a)]
+    mf = model_filter(a)
+    if mf is not None:
+        rows = [r for r in rows if r.get("题目ID") in mf]
+    if a.delivered or a.undelivered:
+        have = {r.get("题目ID") for r in load("clients")}
+        rows = [r for r in rows if (r.get("题目ID") in have) == bool(a.delivered)]
+    return rows
+
+
+def count(rows, field, top=8):
+    c = {}
+    for r in rows:
+        vals = (r.get(field) or "（空）").split(SEP) if field in MULTI else [whole(r.get(field), field) or "（空）"]
+        for v in vals:
+            c[v] = c.get(v, 0) + 1
+    return sorted(c.items(), key=lambda x: -x[1])[:top]
+
+
+def header(rows):
+    m = meta()
+    total = m.get("tables", {}).get("main", {}).get("rows", "?")
+    return f"题库检索（{BASE_URL}，本机缓存同步于 {m.get('synced_at', '?')}），全部 {total} 道里命中 {len(rows)} 道。"
+
+
+# ---------- 命令 ----------
+def cmd_search(a):
+    rows = select(a)
+    if a.ids:
+        print("\n".join(r.get("题目ID", "") for r in rows)); return
+    print(header(rows))
+    if rows:
+        print("按产品线：" + "，".join(f"{k} {v}" for k, v in count(rows, "产品线")))
+        print("按出题方：" + "，".join(f"{k} {v}" for k, v in count(rows, "出题方")))
+        print("按 Rollout 证据：" + "，".join(f"{k} {v}" for k, v in count(rows, "Rollout证据分类")))
+        print(f"\n前 {min(a.limit, len(rows))} 道：")
+        print("| " + " | ".join(SHOW_COLS) + " |"); print("|" + "---|" * len(SHOW_COLS))
+        for r in rows[:a.limit]:
+            print("| " + " | ".join(show(r.get(k, ""), k)[:80] for k in SHOW_COLS) + " |")
+        if len(rows) > a.limit:
+            print(f"……还有 {len(rows) - a.limit} 道没列出；要全部的用 --csv 导出，或加条件缩小。")
+    if a.csv:
+        with open(a.csv, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_COLS, extrasaction="ignore"); w.writeheader()
+            w.writerows({k: whole(v, k) for k, v in r.items()} for r in rows)
+        print(f"全部 {len(rows)} 道已写到 {a.csv}（Excel 能直接打开；含批量下载用的 题目ID、COS对象键、题包字节、下载地址 四列）。")
+
+
+def find_one(key):
+    rows = load("main")
+    hit = [r for r in rows if key in (r.get("题目ID"), r.get("题目名"))] or [r for r in rows if norm(key) in norm(r.get("题目名", ""))]
+    return hit
+
+
+def cmd_show(a):
+    hit = find_one(a.key)
+    if not hit:
+        print(f"题库里没找到「{a.key}」。可以用 search 换关键词找。"); return
+    if len(hit) > 1:
+        print(f"「{a.key}」对上了 {len(hit)} 道，写准一点（题目ID 最准）：")
+        for r in hit[:20]:
+            print(f"- {r.get('题目ID')}  {r.get('题目名')}（{r.get('产品线')}，{r.get('出题方')}）")
+        return
+    r = hit[0]; tid = r.get("题目ID")
+    print(f"{r.get('题目名')}（{tid}），来自 {BASE_URL} 「题库检索」：")
+    order = CSV_COLS + sorted(k for k in r if k not in CSV_COLS)
+    for k in order:
+        v = r.get(k)
+        if v and k not in ("record_id", "下载地址"):
+            print(f"- {k}：{show(v, k)[:400]}")
+    if r.get("下载地址"):
+        print(f"- 下载地址：有（临时签名链接，{r.get('链接到期时间') or '到期时间未知'} 到期；只私聊发给有授权的人）")
+    mrows = [x for x in load("models") if x.get("题目ID") == tid]
+    if mrows:
+        print(f"\n逐模型原始结果（{len(mrows)} 行）：")
+        for x in mrows[:40]:
+            print(f"- {x.get('试验类型')}｜{x.get('模型原名')}｜{x.get('Agent')}｜effort {x.get('Reasoning effort') or '-'}｜"
+                  f"成功 {x.get('成功数')}/{x.get('有效二元trial数')} 有效 trial｜{x.get('结果分类')}｜版本 {x.get('对应规范版本')}")
+    crow = [x for x in load("clients") if x.get("题目ID") == tid]
+    if crow:
+        print("\n甲方交付关系：" + "；".join(f"{x.get('甲方')}（{x.get('状态（历史）')}）" for x in crow))
+
+
+def cmd_stats(a):
+    rows = select(a)
+    print(header(rows))
+    for k, v in count(rows, a.by, top=a.limit):
+        print(f"- {k}：{v}")
+
+
+def cmd_values(a):
+    rows = load("main")
+    if rows and a.field not in rows[0]:
+        print(f"没有「{a.field}」这个字段。可用字段：" + "、".join(k for k in rows[0] if k != "record_id")); return
+    for k, v in count(rows, a.field, top=200):
+        print(f"- {k}：{v}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("sync")
+
+    def filters(p):
+        p.add_argument("terms", nargs="*")
+        for o in ("line", "author", "client", "domain", "tag", "rollout", "quality", "tier", "model"):
+            p.add_argument("--" + o)
+        p.add_argument("--where", action="append")
+        p.add_argument("--solved", action="store_true"); p.add_argument("--unsolved", action="store_true")
+        p.add_argument("--min-trials", type=int, default=1)
+        p.add_argument("--delivered", action="store_true"); p.add_argument("--undelivered", action="store_true")
+    p = sub.add_parser("search"); filters(p)
+    p.add_argument("--limit", type=int, default=20); p.add_argument("--csv"); p.add_argument("--ids", action="store_true")
+    p = sub.add_parser("show"); p.add_argument("key")
+    p = sub.add_parser("stats"); filters(p); p.add_argument("--by", required=True); p.add_argument("--limit", type=int, default=30)
+    p = sub.add_parser("values"); p.add_argument("field")
+    a = ap.parse_args()
+    if a.cmd == "sync":
+        sync(); return
+    {"search": cmd_search, "show": cmd_show, "stats": cmd_stats, "values": cmd_values}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

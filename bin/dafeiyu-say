@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""大肥鱼：执行中往原对话的话题里说话——开工计划、阶段进度、卡片。
+
+  dafeiyu-say plan "<思路、做法、大概多久>"           摸清情况后发一次：打算怎么做、分几步、预计多久
+  dafeiyu-say progress "<做到哪一步、还差什么>"        长任务每 10 分钟左右发一次（距上次不到 5 分钟会被拦下，--force 跳过）
+  dafeiyu-say card <card.json>                       发一张互动卡片（dafeiyu-card 生成的或自己按飞书卡片规范写的）
+  dafeiyu-say update-card <message_id> <card.json>   原地更新已发的卡片（同一张进度卡片反复更新，不重复刷屏）
+  dafeiyu-say status                                 距工单开始、上次计划/进度各过了几分钟
+
+都回复到接下这张工单的那条飞书消息（$DSH_SUPERAGENT_FEISHU_MESSAGE）所在的话题；--message-id 可改成别的消息。
+加 --dry-run 只打印请求不发送。发过的记录在工单目录的 .dafeiyu-say.jsonl。
+最终结果仍按规矩写进 orchestrator_report 的「给人看的回复」，由系统发出；这里只发过程中的计划、进度和卡片。
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LARK = os.environ.get("DAFEIYU_LARK", os.path.expanduser("~/.local/bin/lark-bot"))
+if not os.path.exists(LARK):
+    LARK = "lark-cli"
+DIR = Path(os.environ.get("DSH_SUPERAGENT_DIR") or os.getcwd())
+LOG = DIR / ".dafeiyu-say.jsonl"
+MIN_GAP = 300  # 进度消息之间至少 5 分钟
+
+
+def records():
+    if not LOG.exists():
+        return []
+    out = []
+    for line in LOG.read_text(encoding="utf8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def remember(**rec):
+    with LOG.open("a", encoding="utf8") as f:
+        f.write(json.dumps({"at": time.time(), **rec}, ensure_ascii=False) + "\n")
+
+
+def ago(t):
+    return f"{(time.time() - t) / 60:.0f} 分钟前" if t else "还没有"
+
+
+def lark(args, dry, cwd=None):
+    cmd = [LARK, *args, "--format", "json"] + (["--dry-run"] if dry else [])
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=cwd)
+    if p.returncode != 0:
+        sys.exit("发送失败：" + (p.stderr or p.stdout).strip()[-600:])
+    try:
+        data = json.loads(p.stdout)
+    except ValueError:
+        data = {}
+    d = data.get("data", data) if isinstance(data, dict) else {}
+    return d.get("message_id") or (d.get("message") or {}).get("message_id") or "", p.stdout
+
+
+def target(a):
+    mid = a.message_id or os.environ.get("DSH_SUPERAGENT_FEISHU_MESSAGE", "")
+    if not mid.startswith("om_"):
+        sys.exit("不知道回到哪条消息：这张工单不是从飞书来的，或没有 DSH_SUPERAGENT_FEISHU_MESSAGE。用 --message-id om_xxx 指定。")
+    return mid
+
+
+def key(*parts):
+    return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:40]
+
+
+def say_text(a, kind, text):
+    text = text.strip()
+    if text.startswith("@") and os.path.exists(text[1:]):
+        text = Path(text[1:]).read_text(encoding="utf8").strip()
+    if not text:
+        sys.exit("内容是空的。")
+    last = max([r["at"] for r in records() if r.get("kind") in ("plan", "progress")] or [0])
+    if kind == "progress" and not a.force and last and time.time() - last < MIN_GAP:
+        sys.exit(f"上次计划/进度是 {ago(last)}，不到 5 分钟，先别发；真有新变化加 --force。")
+    mid = target(a)
+    sent, _ = lark(["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--text", text,
+                    "--idempotency-key", key(DIR, kind, text)], a.dry_run)
+    if not a.dry_run:
+        remember(kind=kind, message_id=sent, text=text[:200])
+    print(("（演练，没有真发）" if a.dry_run else "已发到原话题") + f"：{kind}" + (f"，消息 {sent}" if sent else ""))
+
+
+def load_card(path):
+    p = Path(path)
+    card = json.loads(p.read_text(encoding="utf8"))
+    if card.get("schema") != "2.0":
+        sys.exit("卡片要是 Card 2.0（顶层 \"schema\": \"2.0\"），否则不渲染。")
+    size = len(json.dumps(card, ensure_ascii=False).encode())
+    if size > 30000:
+        sys.exit(f"卡片 {size} 字节，超过飞书 30 KB 上限。")
+    return p.resolve()
+
+
+def say_card(a):
+    p = load_card(a.card)
+    mid = target(a)
+    sent, _ = lark(["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--msg-type", "interactive",
+                    "--content", "@" + p.name, "--idempotency-key", key(DIR, "card", p.read_text(encoding="utf8"))], a.dry_run, cwd=p.parent)
+    if not a.dry_run:
+        remember(kind="card", message_id=sent, file=str(p))
+    print(("（演练，没有真发）" if a.dry_run else "已发卡片") + (f"，消息 {sent}（之后用 update-card {sent} 原地更新）" if sent else ""))
+
+
+def update_card(a):
+    p = load_card(a.card)
+    content = json.dumps(json.loads(p.read_text(encoding="utf8")), ensure_ascii=False)
+    body = p.parent / (p.stem + ".patch.json")
+    body.write_text(json.dumps({"content": content}, ensure_ascii=False), encoding="utf8")
+    lark(["im", "messages", "patch", "--params", json.dumps({"message_id": a.message}), "--data", "@" + body.name], a.dry_run, cwd=p.parent)
+    if not a.dry_run:
+        remember(kind="card-update", message_id=a.message, file=str(p))
+    print(("（演练，没有真更新）" if a.dry_run else "已原地更新卡片") + f" {a.message}")
+
+
+def status(a):
+    rs = records()
+    start = os.path.getctime(DIR) if DIR.exists() else 0
+    last = lambda kinds: max([r["at"] for r in rs if r.get("kind") in kinds] or [0])
+    print(f"工单开始：{ago(start)}；上次开工计划：{ago(last(('plan',)))}；上次进度：{ago(last(('progress',)))}；"
+          f"上次卡片：{ago(last(('card', 'card-update')))}")
+    lp = max(last(("plan", "progress")), 0)
+    if start and time.time() - max(lp, start) > 600:
+        print("已经 10 分钟以上没在原话题说话了：如果这件事还要做一阵，发一条 progress。")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--message-id")
+    ap.add_argument("--dry-run", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("plan", "progress"):
+        p = sub.add_parser(name); p.add_argument("text"); p.add_argument("--force", action="store_true")
+    p = sub.add_parser("card"); p.add_argument("card")
+    p = sub.add_parser("update-card"); p.add_argument("message"); p.add_argument("card")
+    sub.add_parser("status")
+    argv, extra = [], []
+    it = iter(sys.argv[1:])
+    for x in it:  # --dry-run / --message-id 写在哪里都认
+        if x == "--dry-run":
+            extra.append(x)
+        elif x == "--message-id":
+            extra += [x, next(it, "")]
+        else:
+            argv.append(x)
+    a = ap.parse_args(extra + argv)
+    if os.environ.get("DAFEIYU_REHEARSAL"):  # 演练里一律只预演，不真发
+        a.dry_run = True
+    if a.cmd in ("plan", "progress"):
+        say_text(a, a.cmd, a.text)
+    elif a.cmd == "card":
+        say_card(a)
+    elif a.cmd == "update-card":
+        update_card(a)
+    else:
+        status(a)
+
+
+if __name__ == "__main__":
+    main()

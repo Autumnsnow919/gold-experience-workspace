@@ -10,4 +10,14 @@
 | meeting-20261114-e神小样指导.txt | 11-14 苏苏给商务和研发讲「做小样的认知」的 34 分钟逐字稿：四个维度、各家偏重、契约一致性、门禁、小样报告怎么写 | 2026-11-14 |
 | images/ | 群里她发的反馈截图（反例挑战、新增检查表、OSWorld 部分奖励原文） | 2026-11-19 至 11-22 |
 
+她写的文档（飞书上，机器人能读到的）：
+
+| 文档 | 本地副本 | 说明 |
+|---|---|---|
+| OSWorld 与 TB：任务设计、评分区分度与 QC 差异分析，https://zcnjjyozjktn.feishu.cn/wiki/UMiawubvAi6aKrkUA7Scv8ySnGh | ../reference/osworld-vs-tb-qc-by-su.md | 11-19 发在「ALE & OS world 方向研发组」，要求「之后题目按照这个去做一下 qc 检查」。2026-11-27 和线上全文逐行对过，一致 |
+| TB4 失败动作细目：48 个可组合模式 | ../reference/tb4-atomic-failure-patterns-by-su.md | 找不到线上原文；文中引用的 66 题配对图谱等 4 个配套文件也没有 |
+| 智能纪要：e神小样指导 2026年11月14日（周嘉文整理），https://data4agi.feishu.cn/docx/NG0UdoZVtoplsXx9GJgcA6wunih | 无，内容和上面 11-14 逐字稿重合 | AI 生成的会议纪要，以逐字稿为准 |
+
+她在自己的飞书空间（另一个企业，域名 zcnjjyozjktn.feishu.cn）里可能还有别的文档，机器人没有那个空间的权限，要她逐份开「获得链接的人可阅读」再把链接发来。
+
 引用她的话时，写日期和群名，不写私聊内容。

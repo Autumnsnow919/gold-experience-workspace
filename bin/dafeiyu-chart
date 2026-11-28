@@ -1,0 +1,6 @@
+#!/bin/sh
+# 大肥鱼：按 JSON 画统一风格的统计图（PNG），插进飞书文档用。用法见 dafeiyu-chart --help。
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PY="${DAFEIYU_PLOT_PY:-$HERE/../../tools/plot-venv/bin/python}"
+[ -x "$PY" ] || { echo "没有画图环境：$PY（在部署目录 tools/plot-venv 装 matplotlib）" >&2; exit 2; }
+exec "$PY" -I "$HERE/../deploy/chart.py" "$@"

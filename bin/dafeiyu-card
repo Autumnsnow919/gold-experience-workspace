@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""大肥鱼：把项目信息、进度数据填进固定模板，生成飞书互动卡片（Card 2.0）JSON。
+
+  dafeiyu-card progress <spec.json> [--out card.json]   进度卡片：指标卡、进度条、分组占比、明细表、结论和下一步
+  dafeiyu-card project  <spec.json> [--out card.json]   项目卡片：目标、关键信息、要求、客户偏好、关键文档、下一步
+  dafeiyu-card example progress|project                打印一份示例 spec，照着填
+
+生成的卡片已按飞书卡片「好看的标准」排好：一个视觉重点（指标卡大数字）、分块清楚、块数 ≤5、
+颜色只取色环上相邻的几种（状态决定主色：进行中蓝、已完成绿、卡住了红）。发送用 dafeiyu-say card。
+"""
+import argparse
+import json
+import sys
+
+STATUS = {  # 状态 → header 颜色、标签颜色、图表配色（色环相邻）
+    "进行中": ("blue", "blue", ["#3370FF", "#C9D7FF"]),
+    "已完成": ("green", "green", ["#34C724", "#C7EEC2"]),
+    "卡住了": ("red", "red", ["#F54A45", "#FDD7D6"]),
+    "在等": ("yellow", "yellow", ["#FFC60A", "#FFF0B8"]),
+}
+PIE = {"blue": ["#3370FF", "#7F3BF5", "#4954E6", "#14C0FF", "#A383F7", "#8FA9FF"],
+       "green": ["#34C724", "#2EA121", "#14C9C9", "#7ED957", "#0D9E9E", "#B7E9A8"],
+       "red": ["#F54A45", "#ED6D0C", "#E2347C", "#FF8F6B", "#C0262D", "#FFB18A"],
+       "yellow": ["#FFC60A", "#ED6D0C", "#7ED957", "#FFD966", "#D99904", "#B7E9A8"]}
+ICON = {"progress": "todo_colorful", "project": "wiki-bitable_colorful"}
+
+
+def md(text, **kw):
+    return {"tag": "markdown", "content": text, "margin": "0px", **kw}
+
+
+def block(elements, bg="grey-50", border=False):
+    """一个视觉块：带底色或描边的容器，块内元素间距 4px。"""
+    c = {"tag": "column", "width": "weighted", "weight": 1, "vertical_spacing": "4px", "padding": "12px", "elements": elements}
+    if border:
+        c.update(background_style="default")
+    else:
+        c.update(background_style=bg)
+    return {"tag": "column_set", "flex_mode": "none", "margin": "0px 0px 12px 0px", "columns": [c]}
+
+
+def header(spec, kind):
+    status = spec.get("status") or "进行中"
+    template, tag_color, _ = STATUS.get(status, STATUS["进行中"])
+    h = {"title": {"tag": "plain_text", "content": spec["title"]}, "template": template,
+         "icon": {"tag": "standard_icon", "token": ICON[kind]},
+         "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": status}, "color": tag_color}]}
+    if spec.get("subtitle"):
+        h["subtitle"] = {"tag": "plain_text", "content": spec["subtitle"]}
+    return h, STATUS.get(status, STATUS["进行中"])
+
+
+def metrics(items, accent):
+    cols = []
+    for m in items[:4]:
+        value = f"{m['value']:,}" if isinstance(m.get("value"), (int, float)) else str(m.get("value", ""))
+        unit = f"<font color='grey'> {m['unit']}</font>" if m.get("unit") else ""
+        color = m.get("color") or accent
+        els = [md(f"## <font color='{color}'>{value}</font>{unit}", text_align="center"),
+               md(f"<font color='grey'>{m['label']}</font>", text_align="center", text_size="notation")]
+        if m.get("note"):
+            els.append(md(f"<font color='grey'>{m['note']}</font>", text_align="center", text_size="notation"))
+        cols.append({"tag": "column", "width": "weighted", "weight": 1, "background_style": "grey-50", "padding": "12px",
+                     "vertical_spacing": "2px", "elements": els})
+    return {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "12px", "margin": "0px 0px 12px 0px", "columns": cols}
+
+
+def pct(done, total):
+    return 0 if not total else round(100 * done / total)
+
+
+def progress_chart(bars, colors):
+    rows = []
+    for b in bars:
+        p = pct(b["done"], b["total"])
+        name = f"{b['label']} {b['done']:,}/{b['total']:,}"
+        rows += [{"name": name, "part": b.get("done_label", "已完成"), "value": p},
+                 {"name": name, "part": "未完成", "value": 100 - p}]
+    return {"tag": "chart", "aspect_ratio": "4:3" if len(bars) > 3 else "2:1", "margin": "0px",
+            "chart_spec": {"type": "bar", "direction": "horizontal", "stack": True, "data": {"values": rows},
+                           "xField": "value", "yField": "name", "seriesField": "part",
+                           "color": colors, "legends": {"visible": False},
+                           "axes": [{"orient": "bottom", "max": 100, "title": {"visible": False}},
+                                    {"orient": "left", "title": {"visible": False}}],
+                           "label": {"visible": True, "position": "inside"}}}
+
+
+def pie_chart(group, palette):
+    return {"tag": "chart", "aspect_ratio": "1:1", "margin": "0px",
+            "chart_spec": {"type": "pie", "title": {"text": group["title"]}, "data": {"values": group["items"]},
+                           "valueField": "value", "categoryField": "name", "innerRadius": 0.55, "outerRadius": 0.8,
+                           "color": palette, "legends": {"visible": True, "orient": "bottom"},
+                           "label": {"visible": True, "position": "outside"}}}
+
+
+def lines(items, numbered=True):
+    return "\n".join((f"{i}. {x}" if numbered else f"- {x}") for i, x in enumerate(items, 1))
+
+
+def links(items):
+    return "\n".join(f"- [{d['name']}]({d['url']})" + (f" <font color='grey'>{d['note']}</font>" if d.get("note") else "") for d in items)
+
+
+def card(h, elements, wide=False):
+    return {"schema": "2.0", "config": {"width_mode": "fill" if wide else "default", "update_multi": True},
+            "header": h, "body": {"padding": "12px 12px 20px 12px", "vertical_spacing": "0px", "elements": elements}}
+
+
+def build_progress(spec):
+    h, (template, _, colors) = header(spec, "progress")
+    accent = template if template != "yellow" else "orange"
+    els = []
+    if spec.get("conclusion"):
+        els.append(md(f"**结论**：{spec['conclusion']}", margin="0px 0px 12px 0px"))
+    if spec.get("metrics"):
+        els.append(metrics(spec["metrics"], accent))
+    if spec.get("bars"):
+        notes = "　".join(f"{b['label']} **{pct(b['done'], b['total'])}%**" for b in spec["bars"])
+        els.append(block([md("**进度**"), progress_chart(spec["bars"], colors), md(f"<font color='grey'>{notes}</font>", text_size="notation")]))
+    groups = spec.get("groups") or []
+    if groups:
+        cols = [{"tag": "column", "width": "weighted", "weight": 1, "vertical_spacing": "4px", "elements": [pie_chart(g, PIE[template])]}
+                for g in groups[:2]]
+        els.append({"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "12px", "margin": "0px 0px 12px 0px",
+                    "background_style": "grey-50", "columns": cols})
+    if spec.get("table"):
+        t = spec["table"]
+        els.append({"tag": "table", "page_size": min(10, max(1, len(t["rows"]))), "row_height": "low", "margin": "0px 0px 12px 0px",
+                    "header_style": {"background_style": "grey", "bold": True, "lines": 1},
+                    "columns": [{"name": f"c{i}", "display_name": c, "data_type": "text", "width": "auto"} for i, c in enumerate(t["columns"])],
+                    "rows": [{f"c{i}": str(v) for i, v in enumerate(r)} for r in t["rows"]]})
+    tail = []
+    if spec.get("next"):
+        tail.append(md("**下一步**\n" + lines(spec["next"])))
+    if spec.get("links"):
+        tail.append(md("**明细**\n" + links(spec["links"])))
+    if tail:
+        els.append(block(tail, bg="default", border=True))
+    return card(h, els, wide=bool(spec.get("table")))
+
+
+def build_project(spec):
+    h, (template, _, _) = header(spec, "project")
+    els = []
+    if spec.get("goal"):
+        els.append(md(f"**目标**：{spec['goal']}", margin="0px 0px 12px 0px"))
+    if spec.get("facts"):
+        cols = [{"tag": "column", "width": "weighted", "weight": 1, "background_style": "grey-50", "padding": "12px", "vertical_spacing": "2px",
+                 "elements": [md(f"<font color='grey'>{f['label']}</font>", text_size="notation"), md(f"**{f['value']}**")]}
+                for f in spec["facts"][:4]]
+        els.append({"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "12px", "margin": "0px 0px 12px 0px", "columns": cols})
+    body = []
+    if spec.get("requirements"):
+        body.append(md("**项目要求**\n" + lines(spec["requirements"])))
+    if spec.get("preferences"):
+        body.append(md("**客户偏好和约定**\n" + lines(spec["preferences"], numbered=False)))
+    if body:
+        els.append(block(body))
+    if spec.get("docs"):
+        els.append(block([md("**关键文档**\n" + links(spec["docs"]))], bg="default", border=True))
+    tail = []
+    if spec.get("state"):
+        tail.append(md(f"**现在**：{spec['state']}"))
+    if spec.get("next"):
+        tail.append(md("**下一步**\n" + lines(spec["next"])))
+    if spec.get("updated"):
+        tail.append(md(f"<font color='grey'>{spec['updated']}</font>", text_size="notation"))
+    if tail:
+        els.append(block(tail, bg="default", border=True))
+    return card(h, els)
+
+
+EXAMPLES = {
+    "progress": {
+        "title": "MAI TB2.1 质检进度", "subtitle": "截至 11-23 14:00 · 订单目标 2000 题", "status": "进行中",
+        "conclusion": "已质检通过 1033 题，完成订单目标的 52%；还有 1023 题没质检。",
+        "metrics": [{"label": "已收到", "value": 2056, "unit": "题"}, {"label": "质检中", "value": 120, "unit": "题"},
+                    {"label": "已通过", "value": 1033, "unit": "题", "color": "green"}, {"label": "满包率", "value": "86%", "note": "包内题数达标的比例"}],
+        "bars": [{"label": "质检进度", "done": 1033, "total": 2056}, {"label": "订单完成", "done": 1033, "total": 2000}],
+        "groups": [{"title": "ABC 分类", "items": [{"name": "A 类", "value": 412}, {"name": "B 类", "value": 455}, {"name": "C 类", "value": 166}]},
+                   {"title": "来源", "items": [{"name": "曼谷批次", "value": 242}, {"name": "首尔批次", "value": 602}, {"name": "供应商复用", "value": 189}]}],
+        "next": ["跑完 1023 题的 Oracle 和 NOP 检查", "按新口径更新台账"],
+        "links": [{"name": "质检明细表", "url": "https://example.feishu.cn/docx/xxx", "note": "每题结果和退回原因"}],
+    },
+    "project": {
+        "title": "MAI TB2.1 项目", "subtitle": "项目卡片 · 更新于 11-23 14:00", "status": "进行中",
+        "goal": "按 TB2.1 官方标准交付 2000 道终端任务题。",
+        "facts": [{"label": "客户", "value": "MAI"}, {"label": "订单", "value": "2000 题"}, {"label": "截止", "value": "11-30"}, {"label": "负责人", "value": "Jiaqi Chen"}],
+        "requirements": ["强模型 Astra 每题 1 条通过的主轨迹，整批步数中位数 ≥30", "弱模型 Luna 跑 4 次，通过率 ≤50%", "分布对齐 TB2.1 官方类别和难度"],
+        "preferences": ["真实素材、专家级业务问题", "报告里不写「甲方通过」这类我们无权代表的说法", "不贴云端地址"],
+        "docs": [{"name": "交付包说明", "url": "https://example.feishu.cn/docx/xxx"}, {"name": "质检流程", "url": "https://example.feishu.cn/docx/yyy"}],
+        "state": "生产已交付 2056 题，质检通过 1033 题。", "next": ["质检剩余 1023 题", "核对供应商批次与新题是否重合"],
+    },
+}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("kind", choices=["progress", "project", "example"])
+    ap.add_argument("spec", help="spec.json 路径；example 时写 progress 或 project")
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    if a.kind == "example":
+        print(json.dumps(EXAMPLES[a.spec], ensure_ascii=False, indent=2))
+        return
+    spec = json.load(open(a.spec, encoding="utf8"))
+    out = (build_progress if a.kind == "progress" else build_project)(spec)
+    text = json.dumps(out, ensure_ascii=False)
+    if len(text.encode()) > 28000:
+        sys.exit("卡片超过 28 KB（飞书上限 30 KB），减少表格行数或分组项。")
+    if a.out:
+        open(a.out, "w", encoding="utf8").write(text)
+        print(f"已生成 {a.out}（{len(text.encode())} 字节）")
+    else:
+        print(text)
+
+
+if __name__ == "__main__":
+    main()

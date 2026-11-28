@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""打包检查（小样版）：对一个已经解压好的题包目录，跑 TB2.1 出题套件里机器能查的结构、格式和清洁检查。只读，不改题包。
+
+  dafeiyu-pack-qc verify <小样目录 | 含若干小样的目录>   跑 package_verify（结构、轨迹数、Oracle/NOP 分数、rubric 报告、
+                                                     第三方内容、密钥、本机路径、私有 IP、API 中断行、文件名）和 hygiene 清洁扫描，
+                                                     结果分「不过 / 要人看 / 不适用」，明细存到小样目录旁边的 pack-qc-report/
+  dafeiyu-pack-qc style  <题目目录 ...> [--twins]       题面模板味检查：同一套写法特征命中 4 项以上、或和别的题面太像（--twins）就标出来
+
+小样目录指里面有 tasks/ 的那一层（Harbor / TB2.1 结构）。不是这种结构的包，这个工具判不了，按 dsh-superagent-sample-review 人工查结构。
+套件：<部署目录>/kits/tb21-mini（从 tb21-authoring-kit v1.11-live-20261124 摘出的检查脚本，只读使用）。
+"""
+import json, subprocess, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEPLOY = HERE.parent.parent
+KIT = DEPLOY / "kits" / "tb21-mini"
+
+
+def samples(root):
+    return sorted(p for p in Path(root).rglob("*") if p.is_dir() and (p / "tasks").is_dir())
+
+
+def verify(arg):
+    p = Path(arg)
+    if not p.is_dir():
+        sys.exit(f"不是目录：{arg}（先用 sampleqc unpack 解压）")
+    found = [p] if (p / "tasks").is_dir() else samples(p)
+    w = (p.parent if (p / "tasks").is_dir() else p) / "pack-qc-report"
+    if not found:
+        sys.exit("找不到小样目录（里面要有 tasks/）：这不是 Harbor / TB2.1 结构，按 dsh-superagent-sample-review 人工查结构")
+    w.mkdir(parents=True, exist_ok=True)
+    for s in found:
+        r = subprocess.run([sys.executable, str(KIT / "scripts/package_verify.py"), "--sample", str(s), "--json"],
+                           capture_output=True, text=True, cwd=KIT)
+        try:
+            out = json.loads(r.stdout)
+        except ValueError:
+            sys.exit(f"package_verify 没跑完：{(r.stderr or r.stdout)[-800:]}")
+        na, fail = [], []
+        for tid, msgs in out["problems"].items():
+            for m in msgs:
+                (na if "DELIVERABLE.json stamp" in m else fail).append(f"{tid}: {m}")
+        hyg = {}
+        for sub in ("trajectories", "validation", "metadata"):
+            if (s / sub).is_dir():
+                h = subprocess.run([sys.executable, str(KIT / "scripts/hygiene.py"), str(s / sub), "--json"], capture_output=True, text=True, cwd=KIT)
+                try:
+                    hyg[sub] = json.loads(h.stdout)
+                except ValueError:
+                    hyg[sub] = {"error": (h.stderr or h.stdout)[-400:]}
+        res = dict(sample=str(s), tasks=out["tasks"], files_scanned=out["files_scanned"], fail=fail, warn=out["warnings"],
+                   not_applicable=na, hygiene_outside_tasks=hyg)
+        rf = w / f"package_verify-{s.name.replace(' ', '_')}.json"
+        rf.write_text(json.dumps(res, ensure_ascii=False, indent=1))
+        print(f"{s.name}：{out['tasks']} 道题，扫了 {out['files_scanned']} 个文件")
+        print(f"  不过 {len(fail)} 条" + ("" if fail else "（package_verify 其余检查全过）"))
+        for m in fail:
+            print("   - " + m[:300])
+        print(f"  要人看 {len(out['warnings'])} 条（WARN）")
+        for m in out["warnings"][:20]:
+            print("   - " + m[:300])
+        print(f"  不适用 {len(na)} 条：出题机上的盖章（DELIVERABLE.json）只有我们自己的出题机有，外来小样没有，不算问题")
+        for sub, h in hyg.items():
+            if isinstance(h, dict):
+                print(f"  {sub}/ 的清洁扫描没跑完：{h.get('error')}"); continue
+            by = {}
+            for f in h:
+                key = f"{f.get('level')} {f.get('rule')}"; by[key] = by.get(key, 0) + 1
+            print(f"  {sub}/ 的清洁扫描（逐条在结果文件里）：" + ("、".join(f"{k} {v} 处" for k, v in sorted(by.items())) or "无发现"))
+        print(f"  全部结果：{rf}")
+
+
+
+def style(args):
+    args = [a if a.startswith("-") else str(Path(a).resolve()) for a in args]   # 套件在 KIT 目录里跑，相对路径先转成绝对路径
+    r = subprocess.run([sys.executable, str(KIT / "scripts/instruction_style.py"), *args], cwd=KIT)
+    sys.exit(r.returncode)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "verify":
+        return verify(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "style":
+        return style(sys.argv[2:])
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -22,5 +22,6 @@ MAX_WORKERS=3
 PEER_BOTS=
 LISTEN_GROUPS=none
 OPEN_CHATS=
+AUTO_QC_CHATS=                # 群 ID 用分号隔开：这些群收全部消息，有人发压缩包或链接时自己判断是不是小样，是就自动质检
 CVM_REGION=ap-bangkok
 HARBOR=/home/goldexp/hvenv/bin/harbor

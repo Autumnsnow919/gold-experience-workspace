@@ -43,5 +43,5 @@
 
 - 结果拉回、确认齐全，马上 down。工单要等人回复、一时不再跑，也先 down。
 - 每次接新工单先跑一次 ls，看到自己以前开的、没在用的机器就 down 掉，并在回复里说一句。
-- 只能销毁自己开的（名字以 goldexp-tmp- 开头、带 goldexp=burst 标签）。别人的机器只看不动。
+- 只能销毁自己开的（名字以 goldexp-tmp- 开头、带 goldexp=burst 标签）。别人的机器只看不动；唯一例外是 cua-author-bkk-01，按 dsh-superagent-windows-fluent 的范围用。
 - 不改机型、安全组和网络。

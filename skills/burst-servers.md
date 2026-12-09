@@ -35,11 +35,11 @@
     {{BIN}}/burst down <机器>                          # 用完销毁
 
 - up 的超时设 900 秒（timeoutMs 900000）。先在曼谷开，配额不够自动换香港、首尔、东京。全都开不出来时换小一点的机型再试；还不行就告诉交办人现在开不出临时机，报告里写「未补跑」。
-- run 马上返回，任务在临时机后台跑。等它跑完时不结束这一轮（见 Ticket scope「停下与继续」）：用 bash 在本机后台跑下面这条，临时机上的结束码文件一出现它就退出；再反复用 job_output（wait=true，timeout_ms=600000）等它，每次醒来用 jobs 看一眼进度。
+- run 马上返回，任务在临时机后台跑。接着用 bash 在本机后台起一个守候任务：临时机上的结束码文件一出现就退出，最多约 2.5 小时也退出。
 
-      until {{BIN}}/burst sh <机器> -- 'test -f ~/jobs/<任务名>.exit'; do sleep 120; done
+      for i in $(seq 70); do {{BIN}}/burst sh <机器> -- 'test -f ~/jobs/<任务名>.exit' && break; sleep 120; done
 
-  跑完马上 pull 回本机，看 result.json 才算跑完（结束码 0 也可能全部出错），拉回后用 {{BIN}}/sampleqc stats 重算，在原话题回话，然后才结束这一轮。
+  然后在原话题报一句进度，结束这一轮（不挂 human_action、不报 ready，见 Ticket scope「停下与继续」）。守候任务退出时系统会叫醒你：先用 jobs 看一眼；跑完了就马上 pull 回本机，看 result.json 才算跑完（结束码 0 也可能全部出错），拉回后用 {{BIN}}/sampleqc stats 重算，在原话题回话；没跑完就先 pull 已出的结果，再起一个守候任务。
 - 并发：32 核用 -n 8 左右，64 核 -n 16 左右；重镜像减半。
 - 同一个工单的几批题，用同一台机器接着跑。
 

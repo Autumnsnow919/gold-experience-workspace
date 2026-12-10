@@ -146,7 +146,7 @@ def _mine(region):
         if tags.get(TAG[0]) != TAG[1]:
             continue
         rows.append(dict(id=m["InstanceId"], name=m["InstanceName"], state=m["InstanceState"], type=m["InstanceType"],
-                         cpu=m["CPU"], mem=m["Memory"], region=region, created=m.get("CreatedTime"), tags=tags))
+                         cpu=m["CPU"], mem=m["Memory"], disk=m["SystemDisk"]["DiskSize"], region=region, created=m.get("CreatedTime"), tags=tags))
     return rows
 
 
@@ -160,15 +160,26 @@ def pick(target, rows=None):
     return hit[0]
 
 
-def hourly(itype, region=None):
-    page = F.tccli("cvm", "DescribeZoneInstanceConfigInfos", "--region", region or REGION, "--Filters", json.dumps(
+INTERNET = {"InternetChargeType": "TRAFFIC_POSTPAID_BY_HOUR", "InternetMaxBandwidthOut": 100, "PublicIpAssigned": True}
+
+
+def hourly(itype, region=None, disk=500):
+    """每小时实际单价：按这台机器的配置（主机 + 系统盘）向腾讯云询价，是账号折扣后的价，和账单一致。
+    12-10 对过账单：首尔 SA4.8XLARGE128 询价 5.0/小时，账单是主机 4.77 + 系统盘 0.23。
+    DescribeZoneInstanceConfigInfos 给的是不打折、不含盘的牌价（同一台 10.64），只用来看有没有货。公网按流量另计，每 GB 约 0.3–0.5，拉结果的量很小。"""
+    region = region or REGION
+    page = F.tccli("cvm", "DescribeZoneInstanceConfigInfos", "--region", region, "--Filters", json.dumps(
         [{"Name": "instance-charge-type", "Values": ["POSTPAID_BY_HOUR"]}, {"Name": "instance-type", "Values": [itype]}]))
-    for c in page.get("InstanceTypeQuotaSet") or []:
-        p = c.get("Price") or {}
-        price = p.get("UnitPriceDiscount") or p.get("UnitPrice")
-        if price:
-            return float(price), c.get("Status"), c["Cpu"], c["Memory"]
-    return None, None, None, None
+    zones = sorted(page.get("InstanceTypeQuotaSet") or [], key=lambda c: c.get("Status") != "SELL")
+    if not zones:
+        return None, None, None, None
+    c = zones[0]
+    r = F.tccli("cvm", "InquiryPriceRunInstances", "--region", region, "--InstanceChargeType", "POSTPAID_BY_HOUR",
+                "--Placement", json.dumps({"Zone": c["Zone"]}), "--InstanceType", itype, "--ImageId", ubuntu_image(region),
+                "--SystemDisk", json.dumps({"DiskType": "CLOUD_BSSD", "DiskSize": disk}), "--InternetAccessible", json.dumps(INTERNET))
+    p = (r.get("Price") or {}).get("InstancePrice") or {}
+    price = p.get("UnitPriceDiscount") or p.get("UnitPrice")
+    return (float(price) if price else None), c.get("Status"), c["Cpu"], c["Memory"]
 
 
 # ---------- 在临时机上跑命令：腾讯云自动化助手 ----------
@@ -305,7 +316,7 @@ def password():
 # ---------- 命令 ----------
 
 def cmd_types(a):
-    print(f"地域 {REGION}（首选，走内网），按量计费，每小时单价（腾讯云接口报价，币种同账号账单）：")
+    print(f"地域 {REGION}（首选，走内网），按量计费，每小时实际单价（按 500 GB 系统盘向腾讯云询价，含账号折扣，和账单一致；公网流量另计，量很小）：")
     for t in TYPES:
         price, status, cpu, mem = hourly(t)
         mark = "（默认）" if t == DEFAULT_TYPE else ""
@@ -334,7 +345,7 @@ def cmd_up(a):
     regions = [a.region] if a.region else REGIONS
     tried = []
     for region in regions:
-        price, status, cpu, mem = hourly(a.type, region)
+        price, status, cpu, mem = hourly(a.type, region, a.disk)
         if status != "SELL":
             tried.append(f"{region} 没货")
             continue
@@ -343,8 +354,7 @@ def cmd_up(a):
                 "--Placement", json.dumps({"Zone": net["zone"]}), "--InstanceType", a.type, "--ImageId", net["image"],
                 "--SystemDisk", json.dumps({"DiskType": "CLOUD_BSSD", "DiskSize": a.disk}),
                 "--VirtualPrivateCloud", json.dumps({"VpcId": net["vpc"], "SubnetId": net["subnet"]}),
-                "--InternetAccessible", json.dumps({"InternetChargeType": "TRAFFIC_POSTPAID_BY_HOUR", "InternetMaxBandwidthOut": 100,
-                                                    "PublicIpAssigned": True}),
+                "--InternetAccessible", json.dumps(INTERNET),
                 "--InstanceCount", "1", "--InstanceName", name, "--SecurityGroupIds", json.dumps([net["sg"]]),
                 "--LoginSettings", json.dumps({"Password": password()}),
                 "--UserData", base64.b64encode(USERDATA.format(home=HOME_ROOT.rstrip("/")).encode()).decode(),
@@ -429,7 +439,7 @@ def cmd_ls(a):
     for r in rows:
         created = parse_t(r["created"]) if r.get("created") else t
         hrs = (t - created).total_seconds() / 3600
-        price = hourly(r["type"], r["region"])[0]
+        price = hourly(r["type"], r["region"], r["disk"])[0]
         exp = r["tags"].get("goldexp-expires")
         cost = f"，已花约 {price * hrs:.1f}" if price else ""
         print(f"- {r['name']}（{r['region']}，{r['id']}）：{STATES.get(r['state'], r['state'])}，{r['type']} {r['cpu']} 核，"
@@ -504,7 +514,7 @@ def terminate(rows, why):
     for r in rows:
         created = parse_t(r["created"]) if r.get("created") else now()
         hrs = (now() - created).total_seconds() / 3600
-        price = hourly(r["type"], r["region"])[0]
+        price = hourly(r["type"], r["region"], r["disk"])[0]
         print(f"已销毁 {r['name']}（{r['id']}）{why}：用了 {hrs:.1f} 小时" + (f"，约 {price * hrs:.1f}" if price else ""))
 
 

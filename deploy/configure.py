@@ -8,6 +8,7 @@
   deploy/configure.py                       # 写入全部（GitHub 未配置时跳过 GitHub 部分）
   deploy/configure.py --github owner/name   # 同时配置 GitHub 工作仓库（agent 账号需已用 gh-agent 登录）
   deploy/configure.py --only prompts        # 只更新提示词和技能（合并技能改动的 PR 后用这个）
+  deploy/configure.py --only policy         # 只更新收哪些群和接单规则，不动评估、执行环境、GitHub 设置
   deploy/configure.py --dry-run             # 只打印将要写入的内容
 """
 import argparse
@@ -255,7 +256,8 @@ def main():
     ap.add_argument("--github", default=os.environ.get("DAFEIYU_GITHUB_REPO", CONF.get("GITHUB_REPO", "")), help="工作仓库 owner/name")
     ap.add_argument("--github-cli", default=str(HOME / ".local/bin/gh-agent"))
     ap.add_argument("--clone", default=str(ROOT), help="工作仓库的本地克隆，工单从它建 worktree")
-    ap.add_argument("--only", choices=["prompts", "settings"], default=None)
+    ap.add_argument("--only", choices=["prompts", "settings", "policy"], default=None,
+                    help="policy：只写飞书来源（收哪些群）和接单规则，不动评估、执行环境和 GitHub 设置（面板里改过的并发数、推理强度不会被覆盖）")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     wait_ready()
@@ -272,6 +274,7 @@ def main():
         synced = policy.get("sources", {}).get("feishu", {}).get("allowed", [])
         feishu["allowed"] = synced if any(x["id"] == OWNER["id"] for x in synced) else [OWNER, *synced]
         put("policy", {**policy, "rules": RULES, "sources": {**policy.get("sources", {}), "feishu": feishu}}, a.dry_run)
+    if a.only in (None, "settings"):
         put("eval", EVAL, a.dry_run)
         executor = call("GET", "settings")["blocks"]["executor"]["value"]
         executor = {**executor, "maxWorkers": int(CONF.get("MAX_WORKERS", 3)), "model": MODEL}
@@ -280,7 +283,7 @@ def main():
         put("executor", executor, a.dry_run)
         if a.github:
             put("source:github", {"enabled": True, "config": {"repository": a.github, "cli": a.github_cli}}, a.dry_run)
-    if a.only != "settings":
+    if a.only in (None, "prompts"):
         save_prompts(a.dry_run)
     state = call("GET", "state")
     problem = state["setup"].get("problem")

@@ -8,7 +8,8 @@
   dafeiyu-say update-card <message_id> <card.json>   原地更新已发的卡片（同一张进度卡片反复更新，不重复刷屏）
   dafeiyu-say status                                 距工单开始、上次计划/进度各过了几分钟
 
-都回复到接下这张工单的那条飞书消息（$DSH_SUPERAGENT_FEISHU_MESSAGE）所在的话题；--message-id 可改成别的消息。
+都回复到接下这张工单的那条飞书消息所在的话题。每次都带 --message-id，值是执行会话说明里 DSH_SUPERAGENT_FEISHU_MESSAGE 那一行：
+这些变量只写在说明里，shell 环境里没有（12-10 查到每张单第一次发进度都因此失败）。例：dafeiyu-say --message-id om_xxx plan "…"
 加 --dry-run 只打印请求不发送。发过的记录在工单目录的 .dafeiyu-say.jsonl。
 最终结果仍按规矩写进 orchestrator_report 的「给人看的回复」，由系统发出；这里只发过程中的计划、进度和卡片。
 """
@@ -66,7 +67,7 @@ def lark(args, dry, cwd=None):
 def target(a):
     mid = a.message_id or os.environ.get("DSH_SUPERAGENT_FEISHU_MESSAGE", "")
     if not mid.startswith("om_"):
-        sys.exit("不知道回到哪条消息：这张工单不是从飞书来的，或没有 DSH_SUPERAGENT_FEISHU_MESSAGE。用 --message-id om_xxx 指定。")
+        sys.exit("不知道回到哪条消息：加 --message-id，值是执行会话说明里 DSH_SUPERAGENT_FEISHU_MESSAGE 那一行（shell 环境里没有这个变量）。")
     return mid
 
 
@@ -88,7 +89,8 @@ def say_text(a, kind, text):
             sys.exit("--at 要填对方的 open_id（ou_ 开头）。")
         text = f'<at user_id="{a.at}">{a.name or ""}</at> ' + text
     mid = target(a)
-    sent, _ = lark(["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--text", text,
+    # 不用 --text：lark-cli 把 @ 开头的 --text 当成文件路径，「@Gary …」这样的话发不出去（12-10 黄金体验）。
+    sent, _ = lark(["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--content", json.dumps({"text": text}, ensure_ascii=False),
                     "--idempotency-key", key(DIR, kind, text)], a.dry_run)
     if not a.dry_run:
         remember(kind=kind, message_id=sent, text=text[:200])

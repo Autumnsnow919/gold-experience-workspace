@@ -3,6 +3,7 @@
 
   dafeiyu-say plan "<思路、做法、大概多久>"           摸清情况后发一次：打算怎么做、分几步、预计多久
   dafeiyu-say progress "<做到哪一步、还差什么>"        长任务每 10 分钟左右发一次（距上次不到 5 分钟会被拦下，--force 跳过）
+  dafeiyu-say ask --at <open_id> "<问题>"              在原话题里 @ 某人问一句（比如问发小样的人有没有需求文档），不挂起工单；--name 写对方名字
   dafeiyu-say card <card.json>                       发一张互动卡片（dafeiyu-card 生成的或自己按飞书卡片规范写的）
   dafeiyu-say update-card <message_id> <card.json>   原地更新已发的卡片（同一张进度卡片反复更新，不重复刷屏）
   dafeiyu-say status                                 距工单开始、上次计划/进度各过了几分钟
@@ -83,6 +84,10 @@ def say_text(a, kind, text):
     last = max([r["at"] for r in records() if r.get("kind") in ("plan", "progress")] or [0])
     if kind == "progress" and not a.force and last and time.time() - last < MIN_GAP:
         sys.exit(f"上次计划/进度是 {ago(last)}，不到 5 分钟，先别发；真有新变化加 --force。")
+    if kind == "ask":
+        if not a.at.startswith("ou_"):
+            sys.exit("--at 要填对方的 open_id（ou_ 开头）。")
+        text = f'<at user_id="{a.at}">{a.name or ""}</at> ' + text
     mid = target(a)
     # 不用 --text：lark-cli 把 @ 开头的 --text 当成文件路径，「@Gary …」这样的话发不出去（12-10 黄金体验）。
     sent, _ = lark(["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--content", json.dumps({"text": text}, ensure_ascii=False),
@@ -142,6 +147,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("plan", "progress"):
         p = sub.add_parser(name); p.add_argument("text"); p.add_argument("--force", action="store_true")
+    p = sub.add_parser("ask"); p.add_argument("text"); p.add_argument("--at", required=True); p.add_argument("--name", default="")
     p = sub.add_parser("card"); p.add_argument("card")
     p = sub.add_parser("update-card"); p.add_argument("message"); p.add_argument("card")
     sub.add_parser("status")
@@ -157,7 +163,7 @@ def main():
     a = ap.parse_args(extra + argv)
     if os.environ.get("DAFEIYU_REHEARSAL"):  # 演练里一律只预演，不真发
         a.dry_run = True
-    if a.cmd in ("plan", "progress"):
+    if a.cmd in ("plan", "progress", "ask"):
         say_text(a, a.cmd, a.text)
     elif a.cmd == "card":
         say_card(a)

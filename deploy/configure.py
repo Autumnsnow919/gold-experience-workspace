@@ -45,12 +45,11 @@ FEISHU = {
     "cli": str(HOME / ".local/bin/lark-bot"),
     "readPageSize": 20,
     "linkTimeoutMs": 5000,
-    # 主工作群和研发组（新）收全部消息，以便判断不 @ 时是不是在叫{{AGENT_NAME}}；其他群只在被 @ 时接收；私聊开启。
-    # OPEN_CHATS 里的群：只在被 @ 时接收，但不在名单上的人 @ 也交给判断（见下面 admission）。
-    # AUTO_QC_CHATS 里的群收全部消息：没人 @ 时发的压缩包、链接也能看到，按「群里发的小样自动质检」规则判断。
+    # 主工作群和研发组（新）收全部消息，以便判断不 @ 时是不是在叫{{AGENT_NAME}}；名单外的群只在被 @ 时接收；私聊开启。
+    # OPEN_CHATS、AUTO_QC_CHATS 里的群都收全部消息（Jiaqi 2026-12-10：「看到消息就开干，不要等别人 @ 你」），
+    # 没 @ 的消息也交给判断，按下面的规则决定接不接：和{{AGENT_NAME}}手上的事有关的接，无关的不回。
     "chats": [c for c in (WORK_CHAT, RND_CHAT) if c["chatId"]]
-             + [{"chatId": c, "name": "", "listen": "all" if c in AUTO_QC_CHATS else "mentions"} for c in OPEN_CHATS]
-             + [{"chatId": c, "name": "", "listen": "all"} for c in AUTO_QC_CHATS if c not in OPEN_CHATS],
+             + [{"chatId": c, "name": "", "listen": "all"} for c in dict.fromkeys([*OPEN_CHATS, *AUTO_QC_CHATS])],
     "directMessages": True,
     "otherChats": "mentions",
 }
@@ -68,7 +67,7 @@ RULES_TEMPLATE = [
             "内容明显是在回应{{AGENT_NAME}}刚说的话——回答它的问题、告诉它「已经照你说的做了」（比如它说「把我拉进去我就试试」，对方说「我拉你进群了，你去看看吧」）、让它继续或去做它刚提到的事。"
             "不匹配的例子：「给agent自己安装就好了，建议放云服务器里面跑」（没有名字，前面{{AGENT_NAME}}也没在跟这个人说话，是对别人说怎么装）；"
             "「这个机器人回复太短了」（在讨论机器人）；「@某同事 你看下」（在叫别人）；只发附件、链接或文档（这类归「群里发的小样自动质检」）；"
-            "「{{AGENT_NAME}}昨天那个统计挺好」（只是提到）；转述它说过的话；致谢和「收到」。"
+            "「{{AGENT_NAME}}昨天那个统计挺好」（只是提到）；转述它说过的话；致谢和「收到」。没点名但明显是{{AGENT_NAME}}的活的，归「和{{AGENT_NAME}}的活有关、没 @ 也接」。"
             "拿不准是不是在叫{{AGENT_NAME}}时不接。接了以后按 Ticket scope 办，需要拍板的照样先问。"
         ),
     },
@@ -117,6 +116,23 @@ RULES_TEMPLATE = [
             "问的同时先做不依赖答案的部分。花钱超出临时机额度、对外承诺、把题目内容发给别人，照样先问负责人。"
         ),
     },
+    {
+        # Jiaqi Chen 2026-12-10 在供应商小样群：「你能不能看到消息就开干，不要等别人 @ 你，无关消息不用回，但是和你任务有关的，你就自己开干」
+        "id": "proactive",
+        "name": "和{{AGENT_NAME}}的活有关、没 @ 也接",
+        "enabled": True,
+        "instruction": (
+            "只在{{AGENT_NAME}}所在的群里匹配，不管有没有 @、发的人在不在名单上。消息没点名{{AGENT_NAME}}，但明显属于它的活，就接单直接开干，不等别人来 @："
+            "一、小样质检的活：有人在群里要求、催问或讨论某份小样的质检、复检、对比、能不能发给客户（「这个谁来看下」「这包质检了吗」「这版改好了，再验一下」「这两份哪个好」），"
+            "或者问{{AGENT_NAME}}之前出过的质检结论、报告、数字（「上次那份为什么退」「这包过了几道」）；"
+            "二、点名之后的接续：同一个人刚 @ 过{{AGENT_NAME}}、或{{AGENT_NAME}}刚在这里回过话（30 分钟内），接着补充材料、更正要求、追问进度；"
+            "三、它负责的事有人在等：别人（包括 AI 同事机器人）问「这个有人跟吗」「{{AGENT_NAME}}那边呢」、或者明显在等小样质检的结果。"
+            "群里已经有工单在做这件事时，挂到那张工单上，不重复开单。"
+            "不匹配：别人之间的闲聊和讨论、对别人说的话、点名了别的人或别的机器人去做的事、量产题包和返修（归白金之星、疯狂钻石、大肥鱼）、"
+            "AI 同事机器人自己的进度和交付通报、已经有别人接手并在做的事、只发文件链接（归「群里发的小样自动质检」）、致谢和「收到」；"
+            "看不出和{{AGENT_NAME}}的活有关的不接，接了也不另外说话。接了以后按 Ticket scope 办，需要拍板的照样先问。"
+        ),
+    },
 ]
 
 RULE_CONF = {**CONF, "AUTO_QC_CHAT_LIST": "、".join(AUTO_QC_CHATS) or "（未配置，不匹配任何群）"}
@@ -131,10 +147,9 @@ POLICY_FEISHU = {
     # 来自 agent.conf 的 PEER_BOTS（「ID:名字」用分号隔开），面板里另加的也保留。
     "bots": [{"id": i.strip(), "name": n.strip()[:100]} for i, _, n in
              (x.partition(":") for x in CONF.get("PEER_BOTS", "").split(";") if x.strip())],
-    # OPEN_CHATS：这些群里没在名单上的人 @ 机器人，也交给判断（推断候选），不直接丢掉。
-    # AUTO_QC_CHATS：谁发的、有没有 @ 都交给判断（谁都可能往群里发小样），由规则决定接不接。
-    "admission": {c: ({"listedUnaddressed": "inferred", "unlistedAddressed": "inferred", "unlistedUnaddressed": "inferred"}
-                      if c in AUTO_QC_CHATS else {"unlistedAddressed": "inferred"}) for c in [*OPEN_CHATS, *AUTO_QC_CHATS]},
+    # OPEN_CHATS、AUTO_QC_CHATS：谁发的、有没有 @ 都交给判断（推断候选），由规则决定接不接（Jiaqi 2026-12-10）。
+    "admission": {c: {"listedUnaddressed": "inferred", "unlistedAddressed": "inferred", "unlistedUnaddressed": "inferred"}
+                  for c in [*OPEN_CHATS, *AUTO_QC_CHATS]},
 }
 
 EVAL = {

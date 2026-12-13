@@ -93,12 +93,27 @@ def pie_chart(group, palette):
                            "label": {"visible": True, "position": "outside"}}}
 
 
+def as_list(value):
+    """Fold a single value into a one-item list.
+
+    Several spec fields hold a list of items: next, requirements, preferences, links. A caller who writes one
+    string where a list is expected means one item, never one item per character, so coerce here instead of
+    letting enumerate() walk the string (2026-12-13: next given as a string rendered one numbered entry per
+    character).
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, dict)):
+        return [value]
+    return list(value)
+
+
 def lines(items, numbered=True):
-    return "\n".join((f"{i}. {x}" if numbered else f"- {x}") for i, x in enumerate(items, 1))
+    return "\n".join((f"{i}. {x}" if numbered else f"- {x}") for i, x in enumerate(as_list(items), 1))
 
 
 def links(items):
-    return "\n".join(f"- [{d['name']}]({d['url']})" + (f" <font color='grey'>{d['note']}</font>" if d.get("note") else "") for d in items)
+    return "\n".join(f"- [{d['name']}]({d['url']})" + (f" <font color='grey'>{d['note']}</font>" if d.get("note") else "") for d in as_list(items))
 
 
 def card(h, elements, wide=False):

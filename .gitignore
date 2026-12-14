@@ -10,3 +10,15 @@ onboard-*/
 *.csv
 /state/
 /dsh-home/
+
+# 质检工单的中间文件不进仓库（12-14 定）
+/history.txt
+/*.zip
+/dl_*.log
+/*.json
+/*.txt
+/draft_*/
+/pkg/
+/pkg_v1/
+/report.md
+/.dafeiyu-say.jsonl

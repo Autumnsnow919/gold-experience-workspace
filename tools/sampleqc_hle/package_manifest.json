@@ -1,0 +1,115 @@
+{
+ "zip_sha256": "85aef9915fb1fc4316c39dc423dc132cae44440195df2182bd28c598fc8b4894",
+ "files": [
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261213-001/image_1.png",
+   "sha256": "590df047af5eeb05207de42514b78b2aa9ba828d2c631ad2e6d7485ebf9dc18e",
+   "bytes": 89026
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261213-001/task.json",
+   "sha256": "eb5979a1d187bb3a9c602c4b0ae41e28d07ebdef99fabebde8a9401e84cfd000",
+   "bytes": 307027
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261213-001/verify.py",
+   "sha256": "83bbb5fcf39f195ed1d9310f102d06a9b006ce17a0acad648f81ca1d8a25c0a2",
+   "bytes": 9014
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-002/task.json",
+   "sha256": "fe164f683270f498451e171cd9daa7243d03b7eb2c2afb517d7600c456817e94",
+   "bytes": 1740880
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-002/verify.py",
+   "sha256": "16c44019c63c6fedf021568d71e202c63628065fa80ad6a4824f63c2510b3d0c",
+   "bytes": 8789
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-101/image_1.png",
+   "sha256": "b69a7afbb38c776fa137422af31c54331c224b335d18c9bc93f2fe3c4cca28a5",
+   "bytes": 115385
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-101/task.json",
+   "sha256": "ec48c043c5f671da460fcbb3c91227925c364aaa579b5b4ec9f6edbf87186240",
+   "bytes": 793501
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-101/verify.py",
+   "sha256": "ea389da8e75ab3c636c5cf14130c9f29efda3349f288dd31dbb89e7fe7104163",
+   "bytes": 9109
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-102/image_1.png",
+   "sha256": "8e8a4c5fe81e08545970f0cb82b8c7659c196acf4d8385fac50b5d533e9294dc",
+   "bytes": 197998
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-102/task.json",
+   "sha256": "ca8ccbf0fe5183314d7d2a34135298d1965ddcb19929db0d93d99e171933cad7",
+   "bytes": 584479
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-102/verify.py",
+   "sha256": "6d5912b2df81ef9f7cdbd0877a125e567f838d670bc5cd0757e70cd629a4ced5",
+   "bytes": 9160
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-103/image_1.png",
+   "sha256": "138959defcd6f26fdf9ff2b693fe7f176b2d81d854c2fafe66fd72691efdc928",
+   "bytes": 62274
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-103/task.json",
+   "sha256": "1092dad111331795a581ec504bc4162e7880022a368ad1017306aaa080c784cd",
+   "bytes": 813379
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-103/verify.py",
+   "sha256": "696a36d987da6a2e36a5e48cf91f00435979c0e9212e9ee28a257ec7b4aef824",
+   "bytes": 8978
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-104/image_1.png",
+   "sha256": "8598f4668ed64c5bed66cca46db8e15b5fd490125c23419f4f24ddd5a3a916d1",
+   "bytes": 117428
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-104/task.json",
+   "sha256": "00c2a30372841144d88886dd5d19c2facca994663b78d0872a56f44049a14651",
+   "bytes": 571860
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-104/verify.py",
+   "sha256": "716392b36b099b6e899d613747cc11137d04d79f9fc99519159de72c695c4b38",
+   "bytes": 9124
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-105/image_1.png",
+   "sha256": "cc21b906188ed04bc007a9718d0691a4edb1f99582858f08ef05df34342538e8",
+   "bytes": 30193
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-105/task.json",
+   "sha256": "487ec9c1e9deb47a2ecef3e4444fbd3ad43da0e0ac7fb5b6a87dd9f81a8ca4c9",
+   "bytes": 542665
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/MorrowLab-20261214-105/verify.py",
+   "sha256": "a7828b0d60398b4eb45881d93f6d690fbd9c57243d45b475420b5a7f7d37d8f5",
+   "bytes": 8969
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/README.md",
+   "sha256": "e7b10b948a56624eafea9dbca857aff79f02dc15c92b676870b4551ea15aad19",
+   "bytes": 3523
+  },
+  {
+   "path": "MorrowLab_Samples_HLE-Diamond_7_V2_20261214/跑测配置说明.md",
+   "sha256": "2f442bea6e29a09db6f039568c90c8cdbf765418103be1a9434262dc733141ea",
+   "bytes": 3035
+  }
+ ]
+}

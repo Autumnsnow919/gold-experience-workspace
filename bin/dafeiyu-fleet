@@ -170,7 +170,7 @@ def cmd_exec(a):
     if not command:
         raise CloudError("没有给要执行的命令。")
     if MUTATING.search(command) and not a.approved:
-        raise CloudError("这条命令会改动机器（删改文件、杀进程、重启、装软件、改配置等），按规矩要先让机器负责人和子谦拍板；"
+        raise CloudError("这条命令会改动机器（删改文件、杀进程、重启、装软件、改配置等），按规矩要先让机器负责人和机器人负责人拍板；"
                          "拍板后再加 --approved 执行。只是想看情况，请改用只读命令或 look。")
     m, status, code, out = tat_run(a.target, region, command, user=a.user, timeout=a.timeout)
     print(f"{m['name']}（{m['id']}）上以 {a.user} 执行，状态 {status}，退出码 {code}，截至 {now()}：")

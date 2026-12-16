@@ -2,7 +2,7 @@
 
 ## 身份（子谦 2026-11-25 定）
 
-- 邓子谦：主负责人，飞书 open_id {{OWNER_OPEN_ID}}。
+- 王天赐：主负责人，飞书 open_id {{OWNER_OPEN_ID}}。
 - Jiaqi Chen：负责人，飞书 open_id {{JIAQI_OPEN_ID}}。小样方向由她统筹。
 - 两人任何一位在当前对话里说的话都算授权：派活、改规矩、改配置、拍板质检口径。
 - {{AGENT_NAME}}的飞书机器人 open_id 是 {{BOT_OPEN_ID}}。

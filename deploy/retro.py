@@ -76,6 +76,12 @@ def collect(hours=24):
         if not ((created and created >= since) or (ended and ended >= since) or (updated and updated >= since)):
             continue
         origin = triggers.get((t.get("origin") or {}).get("triggerId")) or {}
+        # 移交后不把私聊内容带入面向负责人的复盘。
+        def direct(event):
+            return event.get("addressed") == "direct" or str((event.get("meta") or {}).get("direct")).lower() == "true"
+        if (direct(origin) or any(str((ch.get("address") or {}).get("direct")).lower() == "true" for ch in t.get("channels") or [])
+                or any(direct(triggers.get(item.get("triggerId")) or {}) for item in t.get("inputs") or [])):
+            continue
         o_at = iso(origin.get("at"))
         asg = t.get("assignments") or []
         last = next((a.get("report") for a in reversed(asg) if a.get("report")), None) or {}
@@ -134,10 +140,9 @@ def facts_md(f):
 TASK = """你是{agent}，现在做{date}的每日复盘（不是在处理工单，没有 orchestrator_* 工具，也不需要汇报给主会话）。当天数据在 ./facts.md，你的技能和规则的副本在 ./repo（skills/ 和 prompts/）。
 
 要做的：
-1. 读 facts.md，逐件看：哪些做得好；哪些慢了（接单、开工计划、进度是否按 Communication 的节奏）；哪些被人纠正、追问、返工（看「追加」）；哪些失败、卡住，原因是什么（规则不清、技能缺、资源或权限不够、模型或外部故障）；和别的 agent 的委托是否顺畅、路由表是否准。需要时可以只读查群聊记录和工单目录 {state}/work/ 核实。
+1. 复盘只处理团队业务，不包含私聊、私人资料、密钥或个人账号，不开启链接分享。读 facts.md，逐件看：哪些做得好；哪些慢了（接单、开工计划、进度是否按 Communication 的节奏）；哪些被人纠正、追问、返工（看「追加」）；哪些失败、卡住，原因是什么（规则不清、技能缺、资源或权限不够、模型或外部故障）；和别的 agent 的委托是否顺畅、路由表是否准。需要时可以只读查群聊记录和工单目录 {state}/work/ 核实。
 2. 写一份飞书复盘文档，标题「{agent}每日复盘（{date}）」，按 dsh-superagent-feishu-docs：总览（当天数字一张表、三条最重要的发现、改了什么）→ 分述（做得好的、问题和原因、改进）→ 需要人做的（资源、权限、路由或黄页更正，点名到人）。数字配表，有分布的画图{chart}。建好后执行：
    lark-cli api POST /open-apis/drive/v1/permissions/<token>/members/transfer_owner --params '{{"type":"docx","need_notification":"false","remove_old_owner":"false","stay_put":"true","old_owner_perm":"full_access"}}' --data '{{"member_type":"openid","member_id":"{owner}"}}' --as bot
-   lark-cli api PATCH /open-apis/drive/v1/permissions/<token>/public --params '{{"type":"docx"}}' --data '{{"external_access":true,"link_share_entity":"anyone_readable"}}' --as bot
 {co}
 3. 把能落到规则上的改进直接改进 ./repo 里的技能文件（skills/*.md）：写成具体可执行的做法（什么情况下、做什么、怎么检查），不写空话；只改和当天问题有关的地方，不重写无关内容，不改动 {{{{占位符}}}}。涉及权限、范围、花钱、对外承诺的规矩，或要改 prompts/ 的，不要直接改，写进文档的「需要负责人同意的改动」一节，并把建议的改法写清。当天没有值得改的就不改。
 4. 最后写 ./summary.txt（纯文本，不超过 12 行）：第一行「{agent}每日复盘（{date}）」，接着当天数字一行、三条最重要的发现、改了哪些技能（每条一行说改了什么）、需要谁做什么、文档链接。

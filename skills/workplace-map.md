@@ -30,5 +30,5 @@
 
 ## 群里的人和 AI 同事
 
-- 负责人：邓子谦、Jiaqi Chen（见 dsh-superagent-owner）。
+- 负责人：王天赐、Jiaqi Chen（见 dsh-superagent-owner）。
 - AI 同事：ziqian的全能大肥鱼（出题进度、成本、腾讯云机器）、HW的白金之星（量产题包质检和打包检查）、疯狂钻石（量产题返修）。它们管量产，我管小样，不互相代劳。

@@ -327,7 +327,7 @@ def cmd_types(a):
 def cmd_up(a):
     slug = re.sub(r"[^a-z0-9-]+", "-", a.purpose.lower()).strip("-")[:30] or "job"
     if a.type not in TYPES:
-        raise CloudError(f"机型 {a.type} 不在允许范围（{', '.join(TYPES)}）。要更大的先问子谦。")
+        raise CloudError(f"机型 {a.type} 不在允许范围（{', '.join(TYPES)}）。要更大的先问负责人。")
     if not 1 <= a.hours <= MAX_HOURS:
         raise CloudError(f"时长要在 1 到 {MAX_HOURS} 小时之间。")
     if not 50 <= a.disk <= MAX_DISK:
@@ -374,7 +374,7 @@ def cmd_up(a):
                 raise
         break
     else:
-        raise CloudError("开不出来：" + "；".join(tried) + "。换小一点的机型（types 看可选），还不行就问子谦（要清理关机的按量机器或提配额）。")
+        raise CloudError("开不出来：" + "；".join(tried) + "。换小一点的机型（types 看可选），还不行就问负责人（要清理关机的按量机器或提配额）。")
     iid = (res.get("InstanceIdSet") or [None])[0]
     if a.dry_run or not iid:
         print(("预检通过：" if a.dry_run else "腾讯云没有返回实例号：") + f"{region} {a.type}（{cpu} 核 {mem} GB，约 {price}/小时）。"
